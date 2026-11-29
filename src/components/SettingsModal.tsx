@@ -18,7 +18,9 @@ import {
   CategorySheetResult,
   DriveFilterMode,
   ExpenseRecord,
+  IncomeRecord,
   SpreadsheetFileItem,
+  WalkInSaleRecord,
 } from '../types/booking';
 import {
   fetchSpreadsheetMetadata,
@@ -42,7 +44,9 @@ interface SettingsModalProps {
     sheets: TemplateSheetPayload[],
     title?: string,
     availableSheets?: string[],
-    importedExpenses?: ExpenseRecord[]
+    importedExpenses?: ExpenseRecord[],
+    importedIncomes?: IncomeRecord[],
+    importedWalkInSales?: WalkInSaleRecord[]
   ) => Promise<void>;
   onLoadDefaultTemplate: () => void;
   onResetColors: () => void;
@@ -267,7 +271,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 sheets,
                 title,
                 availSheets,
-                importedExpenses
+                importedExpenses,
+                importedIncomes,
+                importedWalkInSales
               ) => {
                 setIsImportingTemplate(true);
                 try {
@@ -277,7 +283,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     sheets,
                     title,
                     availSheets,
-                    importedExpenses
+                    importedExpenses,
+                    importedIncomes,
+                    importedWalkInSales
                   );
                   onClose();
                 } finally {

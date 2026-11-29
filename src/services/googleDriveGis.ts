@@ -15,14 +15,22 @@
  */
 
 import firebaseConfig from '../../firebase-applet-config.json';
+import { ConcertEvent } from '../types/booking';
+import {
+  decryptJsonPayload,
+  getEncryptedStorageItem,
+  setEncryptedStorageItem,
+} from '../utils/cryptoStorage';
 
 export const DRIVE_FILE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
 export const CANONICAL_JSON_BACKUP_FILENAME = 'Seat_Booking_System_Backup.json';
 export const CANONICAL_EXCEL_EXPORT_FILENAME = 'Seat_Bookings_VIP_Standard.xlsx';
+export const DEFAULT_DRIVE_IMAGES_FOLDER_NAME = 'Concert_App_Images';
 
 const STORAGE_KEY_GDRIVE_CLIENT_ID = 'seat_lookup_gdrive_client_id_v1';
 const STORAGE_KEY_GDRIVE_SESSION = 'seat_lookup_gdrive_session_v1';
 const STORAGE_KEY_GDRIVE_ACTIVE_FILES = 'seat_lookup_gdrive_active_files_v1';
+const STORAGE_KEY_GDRIVE_IMAGE_FOLDERS = 'seat_lookup_gdrive_image_folders_v1';
 const GIS_SCRIPT_URL = 'https://accounts.google.com/gsi/client';
 
 export interface DriveConnectedUser {
@@ -167,7 +175,7 @@ function persistSessionToStorage() {
     user: currentDriveUser,
   };
   try {
-    localStorage.setItem(STORAGE_KEY_GDRIVE_SESSION, JSON.stringify(payload));
+    setEncryptedStorageItem(STORAGE_KEY_GDRIVE_SESSION, payload);
   } catch {
     // ignore storage write quota errors
   }
@@ -176,35 +184,36 @@ function persistSessionToStorage() {
 function clearPersistedSessionStorage() {
   try {
     localStorage.removeItem(STORAGE_KEY_GDRIVE_SESSION);
+    localStorage.removeItem(STORAGE_KEY_GDRIVE_IMAGE_FOLDERS);
   } catch {
     // ignore
   }
 }
 
 /**
- * Restores a previously signed-in Google Drive session from localStorage on page load/refresh.
+ * Restores a previously signed-in Google Drive session from localStorage on page load/refresh
+ * (supports both AES-encrypted sessions and legacy unencrypted sessions transparently).
  * Even if expires_at has passed, the session stays active so silent renewal runs automatically
  * on the next Drive API call without forcing a full logout.
  */
 export function hydrateSessionFromStorage(): DriveConnectionState {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY_GDRIVE_SESSION);
-    if (raw) {
-      const parsed = JSON.parse(raw) as Partial<PersistedDriveSession>;
-      if (parsed && typeof parsed.access_token === 'string' && parsed.access_token.trim()) {
-        currentToken = parsed.access_token;
-        currentExpiresAt =
-          typeof parsed.expires_at === 'number' && Number.isFinite(parsed.expires_at)
-            ? parsed.expires_at
-            : 0;
-        currentClientId =
-          typeof parsed.client_id === 'string' && parsed.client_id.trim()
-            ? parsed.client_id.trim()
-            : getStoredDriveClientId();
-        currentDriveUser =
-          parsed.user && typeof parsed.user === 'object' ? parsed.user : null;
-        sessionNeedsReauth = false;
-      }
+    const parsed = getEncryptedStorageItem<Partial<PersistedDriveSession>>(
+      STORAGE_KEY_GDRIVE_SESSION
+    );
+    if (parsed && typeof parsed.access_token === 'string' && parsed.access_token.trim()) {
+      currentToken = parsed.access_token;
+      currentExpiresAt =
+        typeof parsed.expires_at === 'number' && Number.isFinite(parsed.expires_at)
+          ? parsed.expires_at
+          : 0;
+      currentClientId =
+        typeof parsed.client_id === 'string' && parsed.client_id.trim()
+          ? parsed.client_id.trim()
+          : getStoredDriveClientId();
+      currentDriveUser =
+        parsed.user && typeof parsed.user === 'object' ? parsed.user : null;
+      sessionNeedsReauth = false;
     }
   } catch {
     // ignore malformed storage entry
@@ -900,6 +909,7 @@ export async function findExistingDriveFileByName(
 
 /**
  * Downloads and parses a JSON backup file directly from Google Drive API v3 (`?alt=media`).
+ * Transparently decrypts AES-encrypted backups AND seamlessly loads legacy unencrypted JSON backups.
  */
 export async function downloadJsonFileFromGoogleDrive<T = unknown>(
   fileId: string
@@ -919,9 +929,13 @@ export async function downloadJsonFileFromGoogleDrive<T = unknown>(
   }
 
   try {
-    return JSON.parse(text) as T;
-  } catch {
-    throw new Error('ไม่สามารถอ่านข้อมูล JSON จากไฟล์บน Google Drive ได้ (ไฟล์เสียหายหรือไม่ใช่ JSON)');
+    const { data } = decryptJsonPayload<T>(text);
+    return data;
+  } catch (err: any) {
+    throw new Error(
+      err?.message ||
+        'ไม่สามารถอ่านข้อมูล JSON จากไฟล์บน Google Drive ได้ (ไฟล์เสียหายหรือไม่ใช่ JSON)'
+    );
   }
 }
 
@@ -945,4 +959,488 @@ export async function downloadBinaryFileFromGoogleDrive(
     throw new Error('ไฟล์ Excel บน Google Drive ว่างเปล่า (Empty file)');
   }
   return buffer;
+}
+
+// ============================================================================
+// DEDICATED GOOGLE DRIVE IMAGE FOLDER ("Concert_App_Images")
+// ============================================================================
+
+export interface DriveImageFolderInfo {
+  id: string;
+  name: string;
+  webViewLink: string;
+}
+
+export interface DriveUploadedImage {
+  id: string;
+  name: string;
+  mimeType: string;
+  webViewLink: string;
+  thumbnailLink?: string;
+  folderId: string;
+  folderName: string;
+  modifiedTime?: string;
+  size?: string;
+}
+
+const folderCache = new Map<string, DriveImageFolderInfo>();
+
+function loadPersistedFolderCache(): Record<string, DriveImageFolderInfo> {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_GDRIVE_IMAGE_FOLDERS);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function savePersistedFolderCache(key: string, info: DriveImageFolderInfo) {
+  folderCache.set(key, info);
+  try {
+    const existing = loadPersistedFolderCache();
+    existing[key] = info;
+    localStorage.setItem(STORAGE_KEY_GDRIVE_IMAGE_FOLDERS, JSON.stringify(existing));
+  } catch {
+    // ignore
+  }
+}
+
+function clearPersistedFolderCacheEntry(key: string) {
+  folderCache.delete(key);
+  try {
+    const existing = loadPersistedFolderCache();
+    delete existing[key];
+    localStorage.setItem(STORAGE_KEY_GDRIVE_IMAGE_FOLDERS, JSON.stringify(existing));
+  } catch {
+    // ignore
+  }
+}
+
+function sanitizeDriveFolderName(raw: string, fallback: string): string {
+  const cleaned = String(raw || '')
+    .replace(/[\\/:*?"<>|]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 70);
+  return cleaned || fallback;
+}
+
+/**
+ * Checks Google Drive for an existing folder by exact name (and optional parent folder)
+ * using `mimeType = 'application/vnd.google-apps.folder' and trashed = false`.
+ * If not found, creates it via `POST https://www.googleapis.com/drive/v3/files`.
+ */
+async function findOrCreateDriveFolder(
+  folderName: string,
+  parentId?: string,
+  bypassCache = false
+): Promise<DriveImageFolderInfo> {
+  const safeName = sanitizeDriveFolderName(folderName, DEFAULT_DRIVE_IMAGES_FOLDER_NAME);
+  const cacheKey = `${parentId || 'root'}::${safeName}`;
+
+  if (!bypassCache) {
+    const inMem = folderCache.get(cacheKey);
+    if (inMem?.id) return inMem;
+    const persisted = loadPersistedFolderCache()[cacheKey];
+    if (persisted?.id) {
+      folderCache.set(cacheKey, persisted);
+      return persisted;
+    }
+  }
+
+  const escapedName = safeName.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  const queryParts = [
+    "mimeType = 'application/vnd.google-apps.folder'",
+    `name = '${escapedName}'`,
+    'trashed = false',
+  ];
+  if (parentId) {
+    const escapedParent = parentId.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    queryParts.push(`'${escapedParent}' in parents`);
+  }
+
+  const searchUrl = new URL('https://www.googleapis.com/drive/v3/files');
+  searchUrl.searchParams.set('q', queryParts.join(' and '));
+  searchUrl.searchParams.set('orderBy', 'modifiedTime desc');
+  searchUrl.searchParams.set('pageSize', '1');
+  searchUrl.searchParams.set('fields', 'files(id,name,webViewLink)');
+
+  const searchRes = await driveAuthorizedFetch(searchUrl.toString(), { method: 'GET' });
+  if (!searchRes.ok) {
+    throw new Error(await parseGoogleApiError(searchRes));
+  }
+
+  const searchData = await searchRes.json();
+  const existing = Array.isArray(searchData?.files) ? searchData.files[0] : null;
+  if (existing?.id) {
+    const info: DriveImageFolderInfo = {
+      id: existing.id,
+      name: existing.name || safeName,
+      webViewLink:
+        existing.webViewLink || `https://drive.google.com/drive/folders/${existing.id}`,
+    };
+    savePersistedFolderCache(cacheKey, info);
+    return info;
+  }
+
+  // Folder does not exist yet -> create it
+  const metadata: Record<string, unknown> = {
+    name: safeName,
+    mimeType: 'application/vnd.google-apps.folder',
+    parents: [parentId || 'root'],
+  };
+
+  const createRes = await driveAuthorizedFetch(
+    'https://www.googleapis.com/drive/v3/files?fields=id,name,webViewLink',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json; charset=UTF-8',
+      },
+      body: JSON.stringify(metadata),
+    }
+  );
+
+  if (!createRes.ok) {
+    throw new Error(await parseGoogleApiError(createRes));
+  }
+
+  const created = await createRes.json();
+  if (!created?.id) {
+    throw new Error('Google Drive API ไม่ได้ส่งคืนรหัสโฟลเดอร์ (folder ID)');
+  }
+
+  const info: DriveImageFolderInfo = {
+    id: created.id,
+    name: created.name || safeName,
+    webViewLink:
+      created.webViewLink || `https://drive.google.com/drive/folders/${created.id}`,
+  };
+  savePersistedFolderCache(cacheKey, info);
+  return info;
+}
+
+/**
+ * Ensures the dedicated root folder "Concert_App_Images" exists on Google Drive,
+ * and if `concertName` is provided, ensures a clean per-concert subfolder inside it.
+ */
+export async function ensureDriveImageFolder(
+  concertName?: string,
+  bypassCache = false
+): Promise<DriveImageFolderInfo> {
+  const rootFolder = await findOrCreateDriveFolder(
+    DEFAULT_DRIVE_IMAGES_FOLDER_NAME,
+    undefined,
+    bypassCache
+  );
+
+  const cleanConcert = concertName ? sanitizeDriveFolderName(concertName, '') : '';
+  if (!cleanConcert) {
+    return rootFolder;
+  }
+
+  return findOrCreateDriveFolder(cleanConcert, rootFolder.id, bypassCache);
+}
+
+/**
+ * Uploads an image file (payment slip, receipt, walk-in slip, or poster) directly into
+ * the dedicated Google Drive folder (`Concert_App_Images[/<concertName>]`) using multipart upload.
+ * Does NOT overwrite tracked JSON/Excel backup file IDs.
+ */
+export async function uploadImageToDriveFolder(params: {
+  content: Blob | Uint8Array;
+  filename: string;
+  mimeType: string;
+  concertName?: string;
+  description?: string;
+}): Promise<DriveUploadedImage> {
+  const safeFilename =
+    params.filename.trim() || `Slip_Image_${Date.now()}.jpg`;
+
+  const uploadIntoFolder = async (folder: DriveImageFolderInfo) => {
+    const boundary = `-------concert_img_boundary_${Date.now()}_${Math.random()
+      .toString(36)
+      .slice(2, 8)}`;
+
+    const metadata: Record<string, unknown> = {
+      name: safeFilename,
+      mimeType: params.mimeType || 'image/jpeg',
+      parents: [folder.id],
+    };
+    if (params.description) {
+      metadata.description = params.description;
+    }
+
+    const filePart: BlobPart =
+      params.content instanceof Uint8Array
+        ? new Uint8Array(params.content)
+        : params.content;
+
+    const multipartBlob = new Blob(
+      [
+        `--${boundary}\r\n`,
+        'Content-Type: application/json; charset=UTF-8\r\n\r\n',
+        JSON.stringify(metadata),
+        `\r\n--${boundary}\r\n`,
+        `Content-Type: ${params.mimeType || 'image/jpeg'}\r\n\r\n`,
+        filePart,
+        `\r\n--${boundary}--`,
+      ],
+      { type: `multipart/related; boundary=${boundary}` }
+    );
+
+    const endpoint =
+      'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,mimeType,webViewLink,thumbnailLink,modifiedTime,size';
+
+    return driveAuthorizedFetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': `multipart/related; boundary=${boundary}`,
+      },
+      body: multipartBlob,
+    });
+  };
+
+  let targetFolder = await ensureDriveImageFolder(params.concertName, false);
+  let res = await uploadIntoFolder(targetFolder);
+
+  // If cached folder was deleted in Drive (404), recreate folder & retry upload once
+  if (res.status === 404) {
+    clearPersistedFolderCacheEntry(`root::${DEFAULT_DRIVE_IMAGES_FOLDER_NAME}`);
+    targetFolder = await ensureDriveImageFolder(params.concertName, true);
+    res = await uploadIntoFolder(targetFolder);
+  }
+
+  if (!res.ok) {
+    throw new Error(await parseGoogleApiError(res));
+  }
+
+  const data = await res.json();
+  if (!data?.id) {
+    throw new Error('Google Drive API ไม่ได้ส่งคืนรหัสไฟล์รูปภาพ (file ID)');
+  }
+
+  return {
+    id: data.id,
+    name: data.name || safeFilename,
+    mimeType: data.mimeType || params.mimeType || 'image/jpeg',
+    webViewLink: data.webViewLink || `https://drive.google.com/file/d/${data.id}/view`,
+    thumbnailLink: data.thumbnailLink,
+    folderId: targetFolder.id,
+    folderName: params.concertName
+      ? `${DEFAULT_DRIVE_IMAGES_FOLDER_NAME}/${targetFolder.name}`
+      : targetFolder.name,
+    modifiedTime: data.modifiedTime || new Date().toISOString(),
+    size: data.size,
+  };
+}
+
+/**
+ * Fetches an authenticated image file directly from Google Drive API v3 (`?alt=media`)
+ * as a Blob so private `drive.file` images preview smoothly in-app via Object URLs.
+ */
+export async function downloadDriveImageAsBlob(fileId: string): Promise<Blob> {
+  const res = await driveAuthorizedFetch(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`,
+    { method: 'GET' }
+  );
+
+  if (!res.ok) {
+    throw new Error(await parseGoogleApiError(res));
+  }
+
+  const blob = await res.blob();
+  if (!blob || blob.size === 0) {
+    throw new Error('ไฟล์รูปภาพบน Google Drive ว่างเปล่า');
+  }
+  return blob;
+}
+
+/**
+ * Lists uploaded slip/receipt images stored inside the dedicated Google Drive image folder.
+ */
+export async function listDriveFolderImages(
+  concertName?: string
+): Promise<{ folder: DriveImageFolderInfo; images: DriveUploadedImage[] }> {
+  const folder = await ensureDriveImageFolder(concertName, false);
+  const escapedId = folder.id.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  const url = new URL('https://www.googleapis.com/drive/v3/files');
+  url.searchParams.set(
+    'q',
+    `'${escapedId}' in parents and trashed = false and mimeType contains 'image/'`
+  );
+  url.searchParams.set('orderBy', 'modifiedTime desc');
+  url.searchParams.set('pageSize', '50');
+  url.searchParams.set(
+    'fields',
+    'files(id,name,mimeType,webViewLink,thumbnailLink,modifiedTime,size)'
+  );
+
+  const res = await driveAuthorizedFetch(url.toString(), { method: 'GET' });
+  if (!res.ok) {
+    throw new Error(await parseGoogleApiError(res));
+  }
+
+  const data = await res.json();
+  const files = Array.isArray(data?.files) ? data.files : [];
+  return {
+    folder,
+    images: files.map((f: any) => ({
+      id: f.id,
+      name: f.name,
+      mimeType: f.mimeType || 'image/jpeg',
+      webViewLink: f.webViewLink || `https://drive.google.com/file/d/${f.id}/view`,
+      thumbnailLink: f.thumbnailLink,
+      folderId: folder.id,
+      folderName: folder.name,
+      modifiedTime: f.modifiedTime,
+      size: f.size,
+    })),
+  };
+}
+
+function dataUrlToBlobSync(dataUrl: string): { blob: Blob; mimeType: string; ext: string } | null {
+  const match = dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+  if (!match) return null;
+  const mimeType = match[1].toLowerCase();
+  const b64 = match[2];
+  const binaryStr = atob(b64);
+  const bytes = new Uint8Array(binaryStr.length);
+  for (let i = 0; i < binaryStr.length; i++) {
+    bytes[i] = binaryStr.charCodeAt(i);
+  }
+  const ext = mimeType.includes('png')
+    ? 'png'
+    : mimeType.includes('webp')
+    ? 'webp'
+    : 'jpg';
+  return {
+    blob: new Blob([bytes], { type: mimeType }),
+    mimeType,
+    ext,
+  };
+}
+
+/**
+ * Offloads any raw Base64 `data:image/*` strings embedded inside concerts (seats, walk-in sales,
+ * incomes, expenses) directly into the dedicated Google Drive image folder before saving a JSON backup,
+ * preventing JSON backups from bloating with Base64 image payloads.
+ */
+export async function offloadBase64ImagesInConcertsToDrive(
+  concerts: ConcertEvent[]
+): Promise<{ updatedConcerts: ConcertEvent[]; uploadedCount: number }> {
+  let uploadedCount = 0;
+  const dedupeCache = new Map<string, { url: string; fileId: string }>();
+
+  const offloadSingle = async (
+    rawUrl: string | undefined,
+    concertName: string,
+    label: string
+  ): Promise<{ url: string; fileId?: string } | null> => {
+    if (!rawUrl || !rawUrl.startsWith('data:image/')) return null;
+    const cached = dedupeCache.get(rawUrl);
+    if (cached) return cached;
+
+    const converted = dataUrlToBlobSync(rawUrl);
+    if (!converted) return null;
+
+    const safeLabel = label.replace(/[^a-zA-Z0-9ก-๙_-]/g, '_').slice(0, 40) || 'image';
+    const filename = `${safeLabel}_${Date.now()}_${uploadedCount + 1}.${converted.ext}`;
+
+    const uploaded = await uploadImageToDriveFolder({
+      content: converted.blob,
+      filename,
+      mimeType: converted.mimeType,
+      concertName,
+      description: `Auto-offloaded slip/receipt image from ${concertName}`,
+    });
+    uploadedCount += 1;
+    const result = { url: uploaded.webViewLink, fileId: uploaded.id };
+    dedupeCache.set(rawUrl, result);
+    return result;
+  };
+
+  const updatedConcerts: ConcertEvent[] = [];
+
+  for (const concert of concerts) {
+    const cName = concert.name || DEFAULT_DRIVE_IMAGES_FOLDER_NAME;
+
+    const nextCategoryResults = [];
+    for (const catRes of concert.categoryResults || []) {
+      const nextRecords = [];
+      for (const rec of catRes.records || []) {
+        let nextRec = rec;
+        if (rec.slipUrl?.startsWith('data:image/')) {
+          const res1 = await offloadSingle(
+            rec.slipUrl,
+            cName,
+            `Slip1_${rec.tableNumber}`
+          );
+          if (res1) {
+            nextRec = { ...nextRec, slipUrl: res1.url, slipFileId: res1.fileId };
+          }
+        }
+        if (rec.slipUrl2?.startsWith('data:image/')) {
+          const res2 = await offloadSingle(
+            rec.slipUrl2,
+            cName,
+            `Slip2_${rec.tableNumber}`
+          );
+          if (res2) {
+            nextRec = { ...nextRec, slipUrl2: res2.url, slipFileId2: res2.fileId };
+          }
+        }
+        nextRecords.push(nextRec);
+      }
+      nextCategoryResults.push({ ...catRes, records: nextRecords });
+    }
+
+    const nextWalkIns = [];
+    for (const sale of concert.walkInSales || []) {
+      let nextSale = sale;
+      if (sale.slipUrl?.startsWith('data:image/')) {
+        const res = await offloadSingle(sale.slipUrl, cName, `WalkIn_${sale.id.slice(-6)}`);
+        if (res) {
+          nextSale = { ...nextSale, slipUrl: res.url, slipFileId: res.fileId };
+        }
+      }
+      nextWalkIns.push(nextSale);
+    }
+
+    const nextIncomes = [];
+    for (const inc of concert.incomes || []) {
+      let nextInc = inc;
+      if (inc.receiptUrl?.startsWith('data:image/')) {
+        const res = await offloadSingle(inc.receiptUrl, cName, `Income_${inc.id.slice(-6)}`);
+        if (res) {
+          nextInc = { ...nextInc, receiptUrl: res.url, receiptFileId: res.fileId };
+        }
+      }
+      nextIncomes.push(nextInc);
+    }
+
+    const nextExpenses = [];
+    for (const exp of concert.expenses || []) {
+      let nextExp = exp;
+      if (exp.receiptUrl?.startsWith('data:image/')) {
+        const res = await offloadSingle(exp.receiptUrl, cName, `Expense_${exp.id.slice(-6)}`);
+        if (res) {
+          nextExp = { ...nextExp, receiptUrl: res.url, receiptFileId: res.fileId };
+        }
+      }
+      nextExpenses.push(nextExp);
+    }
+
+    updatedConcerts.push({
+      ...concert,
+      categoryResults: nextCategoryResults,
+      walkInSales: nextWalkIns,
+      incomes: nextIncomes,
+      expenses: nextExpenses,
+    });
+  }
+
+  return { updatedConcerts, uploadedCount };
 }

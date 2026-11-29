@@ -21,7 +21,7 @@ import {
   Banknote,
   Landmark,
 } from 'lucide-react';
-import { CategoryConfig, SeatRecord } from '../types/booking';
+import { CategoryConfig, SeatRecord, WalkInSaleRecord } from '../types/booking';
 import { buildUpdatedSeatRecord, parsePaymentMethod } from '../utils/excelTemplate';
 import { formatBaht } from './BookingCard';
 import {
@@ -41,6 +41,7 @@ export { parseBookingDay };
 interface DailyBookingStatusSectionProps {
   records: SeatRecord[];
   categories: CategoryConfig[];
+  walkInSales?: WalkInSaleRecord[];
   onSelectSeat?: (seat: SeatRecord) => void;
   onUpdateRecord?: (updated: SeatRecord) => void;
   onRequestAddTable?: (prefillThaiDate?: string) => void;
@@ -52,6 +53,7 @@ type PaymentMethodFilter = 'all' | 'transfer' | 'cash';
 interface DailySummaryBucket {
   day: ParsedBookingDay;
   seats: SeatRecord[];
+  walkIns: WalkInSaleRecord[];
   totalBooked: number;
   paidCount: number;
   depositCount: number;
@@ -68,6 +70,14 @@ interface DailySummaryBucket {
   paidTransferAmount: number;
   cashCount: number;
   transferCount: number;
+  walkInTicketCount: number;
+  walkInTotalAmount: number;
+  walkInCashAmount: number;
+  walkInTransferAmount: number;
+  combinedTotalAmount: number;
+  combinedPaidAmount: number;
+  combinedCashAmount: number;
+  combinedTransferAmount: number;
   byCategory: Record<string, number>;
 }
 
@@ -81,6 +91,7 @@ function formatPct(part: number, total: number): string {
 export const DailyBookingStatusSection: React.FC<DailyBookingStatusSectionProps> = ({
   records,
   categories,
+  walkInSales = [],
   onSelectSeat,
   onUpdateRecord,
   onRequestAddTable,
@@ -137,17 +148,35 @@ export const DailyBookingStatusSection: React.FC<DailyBookingStatusSectionProps>
     });
   }, [allActiveBookings, zoneFilter, statusFilter, paymentMethodFilter, searchQuery]);
 
-  // Group all filtered active bookings into canonical local YYYY-MM-DD daily buckets
+  const filteredWalkInSales = useMemo(() => {
+    // Walk-in sales are standalone tickets (not tied to a table zone) and are settled immediately
+    if (zoneFilter !== 'all') return [];
+    if (statusFilter === 'deposit' || statusFilter === 'booked') return [];
+
+    const q = searchQuery.trim().toLowerCase();
+    return walkInSales.filter((sale) => {
+      if (paymentMethodFilter !== 'all') {
+        if (parsePaymentMethod(sale.paymentMethod) !== paymentMethodFilter) return false;
+      }
+      if (q) {
+        const hay = `${sale.customerNote || ''} ${sale.saleDate || ''} ${sale.saleTime || ''} walk-in walkin บัตร ${sale.totalAmount}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [walkInSales, zoneFilter, statusFilter, paymentMethodFilter, searchQuery]);
+
+  // Group all filtered active bookings and walk-in sales into canonical local YYYY-MM-DD daily buckets
   const allDailyBuckets: DailySummaryBucket[] = useMemo(() => {
     const map = new Map<string, DailySummaryBucket>();
 
-    for (const seat of filteredActiveBookings) {
-      const parsedDay = parseBookingDay(seat.transferDate);
+    const getOrCreateBucket = (parsedDay: ParsedBookingDay): DailySummaryBucket => {
       let bucket = map.get(parsedDay.key);
       if (!bucket) {
         bucket = {
           day: parsedDay,
           seats: [],
+          walkIns: [],
           totalBooked: 0,
           paidCount: 0,
           depositCount: 0,
@@ -164,10 +193,24 @@ export const DailyBookingStatusSection: React.FC<DailyBookingStatusSectionProps>
           paidTransferAmount: 0,
           cashCount: 0,
           transferCount: 0,
+          walkInTicketCount: 0,
+          walkInTotalAmount: 0,
+          walkInCashAmount: 0,
+          walkInTransferAmount: 0,
+          combinedTotalAmount: 0,
+          combinedPaidAmount: 0,
+          combinedCashAmount: 0,
+          combinedTransferAmount: 0,
           byCategory: {},
         };
         map.set(parsedDay.key, bucket);
       }
+      return bucket;
+    };
+
+    for (const seat of filteredActiveBookings) {
+      const parsedDay = parseBookingDay(seat.transferDate);
+      const bucket = getOrCreateBucket(parsedDay);
 
       bucket.seats.push(seat);
       bucket.totalBooked += 1;
@@ -209,9 +252,31 @@ export const DailyBookingStatusSection: React.FC<DailyBookingStatusSectionProps>
       bucket.byCategory[seat.categoryId] = (bucket.byCategory[seat.categoryId] || 0) + 1;
     }
 
-    // Sort seats within each bucket cleanly by category order then alphanumeric tableNumber
+    for (const sale of filteredWalkInSales) {
+      const parsedDay = parseBookingDay(sale.saleDate);
+      const bucket = getOrCreateBucket(parsedDay);
+      const qty = Math.max(1, Number(sale.quantity) || 1);
+      const amt = Math.max(0, Number(sale.totalAmount) || 0);
+      const method = parsePaymentMethod(sale.paymentMethod);
+
+      bucket.walkIns.push(sale);
+      bucket.walkInTicketCount += qty;
+      bucket.walkInTotalAmount += amt;
+      if (method === 'cash') {
+        bucket.walkInCashAmount += amt;
+      } else {
+        bucket.walkInTransferAmount += amt;
+      }
+    }
+
+    // Finalize combined totals and sort seats cleanly
     const catOrder = new Map(categories.map((c, idx) => [c.id, idx]));
     for (const bucket of map.values()) {
+      bucket.combinedTotalAmount = bucket.totalAmount + bucket.walkInTotalAmount;
+      bucket.combinedPaidAmount = bucket.paidAmount + bucket.walkInTotalAmount;
+      bucket.combinedCashAmount = bucket.cashAmount + bucket.walkInCashAmount;
+      bucket.combinedTransferAmount = bucket.transferMethodAmount + bucket.walkInTransferAmount;
+
       bucket.seats.sort((a, b) => {
         const orderA = catOrder.get(a.categoryId) ?? 999;
         const orderB = catOrder.get(b.categoryId) ?? 999;
@@ -239,7 +304,7 @@ export const DailyBookingStatusSection: React.FC<DailyBookingStatusSectionProps>
     });
 
     return list;
-  }, [filteredActiveBookings, sortDirection, categories]);
+  }, [filteredActiveBookings, filteredWalkInSales, sortDirection, categories]);
 
   // Apply specific calendar date filter (strict local YYYY-MM-DD comparison) if chosen
   const visibleDailyBuckets: DailySummaryBucket[] = useMemo(() => {
@@ -327,6 +392,10 @@ export const DailyBookingStatusSection: React.FC<DailyBookingStatusSectionProps>
     let paidTransferAmount = 0;
     let cashCount = 0;
     let transferCount = 0;
+    let walkInTicketCount = 0;
+    let walkInTotalAmount = 0;
+    let walkInCashAmount = 0;
+    let walkInTransferAmount = 0;
 
     for (const b of visibleDailyBuckets) {
       totalBooked += b.totalBooked;
@@ -344,10 +413,21 @@ export const DailyBookingStatusSection: React.FC<DailyBookingStatusSectionProps>
       paidTransferAmount += b.paidTransferAmount;
       cashCount += b.cashCount;
       transferCount += b.transferCount;
+      walkInTicketCount += b.walkInTicketCount;
+      walkInTotalAmount += b.walkInTotalAmount;
+      walkInCashAmount += b.walkInCashAmount;
+      walkInTransferAmount += b.walkInTransferAmount;
       for (const [catId, cnt] of Object.entries(b.byCategory)) {
         byCategory[catId] = (byCategory[catId] || 0) + cnt;
       }
     }
+
+    const combinedTotalAmount = totalAmount + walkInTotalAmount;
+    const combinedPaidAmount = paidAmount + walkInTotalAmount;
+    const combinedCashAmount = cashAmount + walkInCashAmount;
+    const combinedTransferAmount = transferMethodAmount + walkInTransferAmount;
+    const combinedPaidCashAmount = paidCashAmount + walkInCashAmount;
+    const combinedPaidTransferAmount = paidTransferAmount + walkInTransferAmount;
 
     return {
       totalBooked,
@@ -365,6 +445,16 @@ export const DailyBookingStatusSection: React.FC<DailyBookingStatusSectionProps>
       paidTransferAmount,
       cashCount,
       transferCount,
+      walkInTicketCount,
+      walkInTotalAmount,
+      walkInCashAmount,
+      walkInTransferAmount,
+      combinedTotalAmount,
+      combinedPaidAmount,
+      combinedCashAmount,
+      combinedTransferAmount,
+      combinedPaidCashAmount,
+      combinedPaidTransferAmount,
       byCategory,
     };
   }, [visibleDailyBuckets]);
@@ -465,6 +555,9 @@ export const DailyBookingStatusSection: React.FC<DailyBookingStatusSectionProps>
                 </h2>
                 <span className="px-2.5 py-0.5 rounded-md text-xs font-extrabold bg-indigo-600 text-white font-mono tabular-nums">
                   {dailyInsights.activeDaysCount} วัน · {grandTotals.totalBooked} โต๊ะ
+                  {grandTotals.walkInTicketCount > 0
+                    ? ` · Walk-in ${grandTotals.walkInTicketCount} ใบ`
+                    : ''}
                 </span>
               </div>
               <p className="text-xs text-slate-600 mt-0.5">
@@ -681,13 +774,13 @@ export const DailyBookingStatusSection: React.FC<DailyBookingStatusSectionProps>
           </div>
         )}
 
-        {grandTotals.totalBooked === 0 ? (
+        {grandTotals.totalBooked === 0 && grandTotals.walkInTicketCount === 0 ? (
           <div className="py-12 px-4 text-center bg-slate-50 border-2 border-dashed border-slate-300 rounded-2xl space-y-3">
             <Calendar className="w-10 h-10 text-slate-400 mx-auto" />
             <div className="space-y-1">
               <p className="text-sm font-bold text-slate-800">
                 {selectedIsoDate
-                  ? `ไม่พบโต๊ะที่จองในวันที่ ${selectedDayInfo?.displayLabel || selectedIsoDate}`
+                  ? `ไม่พบโต๊ะที่จองหรือบัตร Walk-in ในวันที่ ${selectedDayInfo?.displayLabel || selectedIsoDate}`
                   : hasActiveFilters
                     ? 'ไม่พบรายการจองโต๊ะที่ตรงกับตัวกรองที่เลือก'
                     : 'ยังไม่มีข้อมูลการจองโต๊ะในระบบ'}
@@ -695,7 +788,7 @@ export const DailyBookingStatusSection: React.FC<DailyBookingStatusSectionProps>
               <p className="text-xs text-slate-500 max-w-md mx-auto">
                 {hasActiveFilters
                   ? 'ลองล้างตัวกรองวันที่ โซน สถานะ หรือคำค้นหา เพื่อดูโต๊ะที่จองทั้งหมดในระบบ'
-                  : 'เมื่อเพิ่มข้อมูลการจอง ระบบจะลงวันที่ของวันนั้นให้อัตโนมัติ พร้อมสรุปสถานะการจองบัตรรายวันเป็นกราฟและตารางทันที'}
+                  : 'เมื่อเพิ่มข้อมูลการจองหรือขายบัตร Walk-in ระบบจะลงวันที่ของวันนั้นให้อัตโนมัติ พร้อมสรุปสถานะรายวันทันที'}
               </p>
             </div>
             <div className="flex flex-wrap items-center justify-center gap-2">
@@ -725,7 +818,7 @@ export const DailyBookingStatusSection: React.FC<DailyBookingStatusSectionProps>
           </div>
         ) : (
           <>
-            {/* 3-Card Payment Method Subtotal Strip (Bank Transfer / Cash / Grand Total) */}
+            {/* 3-Card Payment Method Subtotal Strip (Bank Transfer / Cash / Grand Total — Tables + Walk-in) */}
             <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
               <div className="p-4 rounded-xl bg-blue-50/80 border-2 border-blue-300 flex items-center justify-between gap-3">
                 <div className="space-y-0.5 min-w-0">
@@ -734,10 +827,14 @@ export const DailyBookingStatusSection: React.FC<DailyBookingStatusSectionProps>
                     ยอดเงินโอน (Bank Transfer)
                   </p>
                   <p className="text-xl sm:text-2xl font-extrabold font-mono tabular-nums text-blue-800">
-                    {formatBaht(grandTotals.transferMethodAmount)}
+                    {formatBaht(grandTotals.combinedTransferAmount)}
                   </p>
                   <p className="text-[11px] font-mono text-blue-700 tabular-nums">
-                    {grandTotals.transferCount} โต๊ะ · ชำระแล้ว {formatBaht(grandTotals.paidTransferAmount)} ({formatPct(grandTotals.transferMethodAmount, grandTotals.totalAmount)})
+                    ค่าโต๊ะ {formatBaht(grandTotals.transferMethodAmount)}
+                    {grandTotals.walkInTransferAmount > 0
+                      ? ` + Walk-in ${formatBaht(grandTotals.walkInTransferAmount)}`
+                      : ''}
+                    {' · '}({formatPct(grandTotals.combinedTransferAmount, grandTotals.combinedTotalAmount)})
                   </p>
                 </div>
                 <span className="p-2.5 rounded-xl bg-blue-100 text-blue-700 border border-blue-200 shrink-0">
@@ -752,10 +849,14 @@ export const DailyBookingStatusSection: React.FC<DailyBookingStatusSectionProps>
                     ยอดเงินสด (Cash)
                   </p>
                   <p className="text-xl sm:text-2xl font-extrabold font-mono tabular-nums text-emerald-800">
-                    {formatBaht(grandTotals.cashAmount)}
+                    {formatBaht(grandTotals.combinedCashAmount)}
                   </p>
                   <p className="text-[11px] font-mono text-emerald-700 tabular-nums">
-                    {grandTotals.cashCount} โต๊ะ · ชำระแล้ว {formatBaht(grandTotals.paidCashAmount)} ({formatPct(grandTotals.cashAmount, grandTotals.totalAmount)})
+                    ค่าโต๊ะ {formatBaht(grandTotals.cashAmount)}
+                    {grandTotals.walkInCashAmount > 0
+                      ? ` + Walk-in ${formatBaht(grandTotals.walkInCashAmount)}`
+                      : ''}
+                    {' · '}({formatPct(grandTotals.combinedCashAmount, grandTotals.combinedTotalAmount)})
                   </p>
                 </div>
                 <span className="p-2.5 rounded-xl bg-emerald-100 text-emerald-700 border border-emerald-200 shrink-0">
@@ -770,10 +871,13 @@ export const DailyBookingStatusSection: React.FC<DailyBookingStatusSectionProps>
                     ยอดรวมทั้งหมด ({selectedIsoDate ? 'เฉพาะวันที่เลือก' : 'ทุกวัน'})
                   </p>
                   <p className="text-xl sm:text-2xl font-extrabold font-mono tabular-nums text-white">
-                    {formatBaht(grandTotals.totalAmount)}
+                    {formatBaht(grandTotals.combinedTotalAmount)}
                   </p>
                   <p className="text-[11px] font-mono text-emerald-300 tabular-nums">
-                    {grandTotals.totalBooked} โต๊ะ · ชำระแล้ว {formatBaht(grandTotals.paidAmount)}
+                    ค่าโต๊ะ {formatBaht(grandTotals.totalAmount)} ({grandTotals.totalBooked} โต๊ะ)
+                    {grandTotals.walkInTicketCount > 0
+                      ? ` + Walk-in ${formatBaht(grandTotals.walkInTotalAmount)} (${grandTotals.walkInTicketCount} ใบ)`
+                      : ''}
                   </p>
                 </div>
                 <span className="p-2.5 rounded-xl bg-white/10 text-amber-300 border border-white/15 shrink-0">
@@ -1146,7 +1250,7 @@ export const DailyBookingStatusSection: React.FC<DailyBookingStatusSectionProps>
                             </div>
                           </td>
 
-                          {/* Zone Breakdown Badges */}
+                          {/* Zone Breakdown Badges + Walk-in Ticket Badge */}
                           <td className="py-3.5 px-3">
                             <div className="flex flex-wrap items-center gap-1.5">
                               {categories.map((cat) => {
@@ -1162,6 +1266,12 @@ export const DailyBookingStatusSection: React.FC<DailyBookingStatusSectionProps>
                                   </span>
                                 );
                               })}
+                              {bucket.walkInTicketCount > 0 && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold bg-teal-600 text-white font-mono tabular-nums">
+                                  <Ticket className="w-3 h-3" />
+                                  Walk-in: {bucket.walkInTicketCount} ใบ
+                                </span>
+                              )}
                             </div>
                           </td>
 
@@ -1186,6 +1296,12 @@ export const DailyBookingStatusSection: React.FC<DailyBookingStatusSectionProps>
                                   จอง/รอชำระ {bucket.unpaidBookedCount}
                                 </span>
                               )}
+                              {bucket.totalBooked === 0 && bucket.walkInTicketCount > 0 && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold bg-teal-100 text-teal-800 border border-teal-200 font-mono tabular-nums">
+                                  <CheckCircle2 className="w-3 h-3 text-teal-600" />
+                                  Walk-in ชำระแล้ว
+                                </span>
+                              )}
                             </div>
                           </td>
 
@@ -1205,29 +1321,34 @@ export const DailyBookingStatusSection: React.FC<DailyBookingStatusSectionProps>
                             </span>
                           </td>
 
-                          {/* Daily Revenue with Cash vs Bank Transfer Subtotals */}
+                          {/* Daily Revenue with Cash vs Bank Transfer Subtotals (Tables + Walk-in) */}
                           <td className="py-3.5 px-4 text-right whitespace-nowrap">
                             <p className="text-sm font-extrabold font-mono tabular-nums text-slate-900">
-                              {formatBaht(bucket.totalAmount)}
+                              {formatBaht(bucket.combinedTotalAmount)}
                             </p>
                             <div className="flex items-center justify-end gap-1.5 mt-0.5 text-[10px] font-mono font-bold tabular-nums">
-                              {bucket.transferMethodAmount > 0 && (
+                              {bucket.combinedTransferAmount > 0 && (
                                 <span className="px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200">
-                                  โอน {formatBaht(bucket.transferMethodAmount)}
+                                  โอน {formatBaht(bucket.combinedTransferAmount)}
                                 </span>
                               )}
-                              {bucket.cashAmount > 0 && (
+                              {bucket.combinedCashAmount > 0 && (
                                 <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
-                                  สด {formatBaht(bucket.cashAmount)}
+                                  สด {formatBaht(bucket.combinedCashAmount)}
                                 </span>
                               )}
                             </div>
+                            {bucket.walkInTotalAmount > 0 && (
+                              <p className="text-[10px] font-mono tabular-nums text-teal-700 font-bold mt-0.5">
+                                โต๊ะ {formatBaht(bucket.totalAmount)} · Walk-in {formatBaht(bucket.walkInTotalAmount)}
+                              </p>
+                            )}
                             {bucket.unpaidAmount > 0 ? (
                               <p className="text-[11px] font-mono tabular-nums text-emerald-700 font-semibold mt-0.5">
-                                ชำระแล้ว {formatBaht(bucket.paidAmount)}
+                                ชำระแล้ว {formatBaht(bucket.combinedPaidAmount)}
                               </p>
                             ) : (
-                              bucket.totalAmount > 0 && (
+                              bucket.combinedTotalAmount > 0 && (
                                 <p className="text-[11px] font-semibold text-emerald-600 mt-0.5">
                                   ชำระครบ 100%
                                 </p>
@@ -1245,7 +1366,7 @@ export const DailyBookingStatusSection: React.FC<DailyBookingStatusSectionProps>
                                 </>
                               ) : (
                                 <>
-                                  ดูโต๊ะ ({bucket.totalBooked})
+                                  ดูรายการ ({bucket.totalBooked + bucket.walkIns.length})
                                   <ChevronDown className="w-3.5 h-3.5" />
                                 </>
                               )}
@@ -1413,6 +1534,52 @@ export const DailyBookingStatusSection: React.FC<DailyBookingStatusSectionProps>
                                     );
                                   })}
                                 </div>
+
+                                {bucket.walkIns.length > 0 && (
+                                  <div className="pt-3 mt-3 border-t border-teal-200 space-y-2">
+                                    <p className="text-xs font-extrabold text-teal-900 flex items-center gap-1.5">
+                                      <Ticket className="w-3.5 h-3.5 text-teal-600" />
+                                      รายการขายบัตร Walk-in วันที่ {bucket.day.displayLabel} ({bucket.walkInTicketCount} ใบ · รวม {formatBaht(bucket.walkInTotalAmount)} — สด {formatBaht(bucket.walkInCashAmount)} / โอน {formatBaht(bucket.walkInTransferAmount)})
+                                    </p>
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                                      {bucket.walkIns.map((sale) => {
+                                        const isCash = parsePaymentMethod(sale.paymentMethod) === 'cash';
+                                        return (
+                                          <div
+                                            key={sale.id}
+                                            className="p-2.5 rounded-xl bg-teal-50/60 border border-teal-200 flex items-center justify-between gap-2 text-xs"
+                                          >
+                                            <div className="min-w-0 space-y-0.5">
+                                              <div className="flex items-center gap-1.5">
+                                                <span className="px-1.5 py-0.5 rounded bg-teal-600 text-white font-mono font-bold text-[10px]">
+                                                  {sale.quantity} ใบ
+                                                </span>
+                                                <span
+                                                  className={`px-1.5 py-0.5 rounded text-white font-bold text-[10px] ${
+                                                    isCash ? 'bg-emerald-600' : 'bg-blue-600'
+                                                  }`}
+                                                >
+                                                  {isCash ? 'เงินสด' : 'เงินโอน'}
+                                                </span>
+                                                {sale.saleTime && (
+                                                  <span className="text-[10px] font-mono text-slate-500">
+                                                    {sale.saleTime} น.
+                                                  </span>
+                                                )}
+                                              </div>
+                                              <p className="text-[11px] text-slate-700 truncate">
+                                                {sale.customerNote || 'ลูกค้า Walk-in หน้างาน'}
+                                              </p>
+                                            </div>
+                                            <span className="font-mono font-extrabold text-teal-800 shrink-0 tabular-nums">
+                                              {formatBaht(sale.totalAmount)}
+                                            </span>
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+                                )}
                               </div>
                             </td>
                           </tr>
@@ -1429,7 +1596,12 @@ export const DailyBookingStatusSection: React.FC<DailyBookingStatusSectionProps>
                       รวมทั้งหมด ({visibleDailyBuckets.length} กลุ่มวัน)
                     </td>
                     <td className="py-3.5 px-3 font-mono tabular-nums whitespace-nowrap">
-                      {grandTotals.totalBooked.toLocaleString('th-TH')} โต๊ะ (100%)
+                      {grandTotals.totalBooked.toLocaleString('th-TH')} โต๊ะ
+                      {grandTotals.walkInTicketCount > 0 && (
+                        <span className="block text-[11px] text-teal-300">
+                          + Walk-in {grandTotals.walkInTicketCount.toLocaleString('th-TH')} ใบ
+                        </span>
+                      )}
                     </td>
                     <td className="py-3.5 px-3">
                       <div className="flex flex-wrap items-center gap-1.5">
@@ -1446,6 +1618,11 @@ export const DailyBookingStatusSection: React.FC<DailyBookingStatusSectionProps>
                             </span>
                           );
                         })}
+                        {grandTotals.walkInTicketCount > 0 && (
+                          <span className="px-2 py-0.5 rounded text-[11px] font-mono tabular-nums bg-teal-600 text-white">
+                            Walk-in: {grandTotals.walkInTicketCount} ใบ
+                          </span>
+                        )}
                       </div>
                     </td>
                     <td className="py-3.5 px-3 font-mono tabular-nums whitespace-nowrap">
@@ -1466,13 +1643,13 @@ export const DailyBookingStatusSection: React.FC<DailyBookingStatusSectionProps>
                       {grandTotals.checkedInCount} / {grandTotals.totalBooked}
                     </td>
                     <td className="py-3.5 px-4 text-right font-mono tabular-nums whitespace-nowrap">
-                      <div>{formatBaht(grandTotals.totalAmount)}</div>
+                      <div>{formatBaht(grandTotals.combinedTotalAmount)}</div>
                       <div className="text-[11px] text-blue-300 font-semibold">
-                        โอน {formatBaht(grandTotals.transferMethodAmount)} ·{' '}
-                        <span className="text-emerald-300">สด {formatBaht(grandTotals.cashAmount)}</span>
+                        โอน {formatBaht(grandTotals.combinedTransferAmount)} ·{' '}
+                        <span className="text-emerald-300">สด {formatBaht(grandTotals.combinedCashAmount)}</span>
                       </div>
                       <div className="text-[10px] text-slate-300 font-medium">
-                        ชำระแล้ว {formatBaht(grandTotals.paidAmount)}
+                        ชำระแล้ว {formatBaht(grandTotals.combinedPaidAmount)}
                       </div>
                     </td>
                     <td className="py-3.5 px-3" />

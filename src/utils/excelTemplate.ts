@@ -5,9 +5,12 @@ import {
   ConcertEvent,
   ExpenseCategoryId,
   ExpenseRecord,
+  IncomeCategoryId,
+  IncomeRecord,
   PaymentMethod,
   SeatRecord,
   SheetColumnMap,
+  WalkInSaleRecord,
 } from '../types/booking';
 import {
   BatchReadResponse,
@@ -105,6 +108,69 @@ export function matchExpenseCategoryByText(rawText: string): {
     return { id: 'marketing', label: getExpenseCategoryLabel('marketing') };
   }
   return { id: 'other', label: getExpenseCategoryLabel('other') };
+}
+
+export const INCOME_TEMPLATE_HEADERS = [
+  'วันที่รับเงิน',
+  'รายการรายรับ',
+  'หมวดหมู่',
+  'ช่องทางชำระเงิน',
+  'จำนวนเงิน',
+  'ผู้จ่าย/หมายเหตุ',
+  'ลิงก์หลักฐาน/สลิป',
+];
+
+export const WALKIN_TEMPLATE_HEADERS = [
+  'วันที่ขาย',
+  'เวลา',
+  'จำนวนบัตร (ใบ)',
+  'ราคาต่อใบ (บาท)',
+  'ยอดรวม (บาท)',
+  'วิธีชำระเงิน',
+  'หมายเหตุ / ลูกค้า',
+  'ลิงก์สลิป',
+];
+
+export const INCOME_CATEGORY_OPTIONS: Array<{
+  id: IncomeCategoryId;
+  label: string;
+  colorHex: string;
+}> = [
+  { id: 'sponsor', label: 'สปอนเซอร์ / ผู้สนับสนุน', colorHex: '#059669' },
+  { id: 'ticket_walkin', label: 'จำหน่ายบัตรหน้างาน / Walk-in', colorHex: '#2563EB' },
+  { id: 'food_drink', label: 'ขายอาหาร / เครื่องดื่ม / เปิดบิล', colorHex: '#D97706' },
+  { id: 'merchandise', label: 'ของที่ระลึก / สินค้าหน้างาน', colorHex: '#7C3AED' },
+  { id: 'donation', label: 'เงินสนับสนุน / บริจาค / ทิป', colorHex: '#0D9488' },
+  { id: 'other_income', label: 'รายรับอื่นๆ', colorHex: '#475569' },
+];
+
+export function getIncomeCategoryLabel(id: IncomeCategoryId): string {
+  return (
+    INCOME_CATEGORY_OPTIONS.find((c) => c.id === id)?.label || 'รายรับอื่นๆ'
+  );
+}
+
+export function matchIncomeCategoryByText(rawText: string): {
+  id: IncomeCategoryId;
+  label: string;
+} {
+  const norm = String(rawText || '').trim().toLowerCase();
+  if (norm.includes('สปอนเซอร์') || norm.includes('sponsor') || norm.includes('ผู้สนับสนุน')) {
+    return { id: 'sponsor', label: getIncomeCategoryLabel('sponsor') };
+  }
+  if (norm.includes('บัตร') || norm.includes('walk') || norm.includes('ticket') || norm.includes('หน้างาน')) {
+    return { id: 'ticket_walkin', label: getIncomeCategoryLabel('ticket_walkin') };
+  }
+  if (norm.includes('อาหาร') || norm.includes('เครื่องดื่ม') || norm.includes('บิล') || norm.includes('food') || norm.includes('drink')) {
+    return { id: 'food_drink', label: getIncomeCategoryLabel('food_drink') };
+  }
+  if (norm.includes('ของที่ระลึก') || norm.includes('สินค้า') || norm.includes('merch')) {
+    return { id: 'merchandise', label: getIncomeCategoryLabel('merchandise') };
+  }
+  if (norm.includes('บริจาค') || norm.includes('ทิป') || norm.includes('donation')) {
+    return { id: 'donation', label: getIncomeCategoryLabel('donation') };
+  }
+  return { id: 'other_income', label: getIncomeCategoryLabel('other_income') };
 }
 
 export interface ParsedSheetData {
@@ -943,13 +1009,15 @@ export function downloadExcelTemplate(categories: CategoryConfig[]) {
 
 /**
  * Builds the multi-sheet XLSX workbook containing all configured seat categories,
- * Expenses ("รายจ่าย"), and Financial Summary ("สรุปงบการเงิน").
+ * Additional Incomes ("รายรับเพิ่มเติม"), Expenses ("รายจ่าย"), and Financial Summary ("สรุปงบการเงิน").
  */
 export function buildCurrentDataWorkbook(
   categories: CategoryConfig[],
   categoryResults: CategorySheetResult[],
   expenses: ExpenseRecord[],
-  concertName?: string
+  concertName?: string,
+  incomes: IncomeRecord[] = [],
+  walkInSales: WalkInSaleRecord[] = []
 ): XLSX.WorkBook {
   const wb = XLSX.utils.book_new();
   const usedNames = new Set<string>();
@@ -1024,6 +1092,35 @@ export function buildCurrentDataWorkbook(
     XLSX.utils.book_append_sheet(wb, ws, finalName);
   }
 
+  // Sheet: รายรับเพิ่มเติม (Additional Incomes)
+  const incomeRows: (string | number)[][] = [INCOME_TEMPLATE_HEADERS];
+  for (const inc of incomes) {
+    incomeRows.push([
+      inc.incomeDate || '',
+      inc.title || '',
+      inc.categoryLabel || getIncomeCategoryLabel(inc.category),
+      getPaymentMethodLabel(inc.paymentMethod),
+      inc.amount || 0,
+      inc.payerOrNote || '',
+      inc.receiptUrl && !inc.receiptUrl.startsWith('data:')
+        ? inc.receiptUrl
+        : inc.receiptUrl
+        ? '[แนบรูปหลักฐานในระบบ]'
+        : '',
+    ]);
+  }
+  const incWs = XLSX.utils.aoa_to_sheet(incomeRows);
+  incWs['!cols'] = [
+    { wch: 16 },
+    { wch: 32 },
+    { wch: 26 },
+    { wch: 16 },
+    { wch: 16 },
+    { wch: 28 },
+    { wch: 36 },
+  ];
+  XLSX.utils.book_append_sheet(wb, incWs, 'รายรับเพิ่มเติม');
+
   // Sheet: รายจ่าย (Expenses)
   const expenseRows: (string | number)[][] = [EXPENSE_TEMPLATE_HEADERS];
   for (const exp of expenses) {
@@ -1051,42 +1148,100 @@ export function buildCurrentDataWorkbook(
   ];
   XLSX.utils.book_append_sheet(wb, expWs, 'รายจ่าย');
 
+  // Sheet: ขายบัตร Walk-in (Standalone Walk-in Ticket Sales)
+  const walkInRows: (string | number)[][] = [WALKIN_TEMPLATE_HEADERS];
+  for (const w of walkInSales) {
+    walkInRows.push([
+      w.saleDate || '',
+      w.saleTime || '',
+      w.quantity || 1,
+      w.unitPrice || 0,
+      w.totalAmount || 0,
+      getPaymentMethodLabel(w.paymentMethod),
+      w.customerNote || '',
+      w.slipUrl && !w.slipUrl.startsWith('data:')
+        ? w.slipUrl
+        : w.slipUrl
+        ? '[แนบรูปสลิปในระบบ]'
+        : '',
+    ]);
+  }
+  const walkInWs = XLSX.utils.aoa_to_sheet(walkInRows);
+  walkInWs['!cols'] = [
+    { wch: 16 },
+    { wch: 12 },
+    { wch: 16 },
+    { wch: 16 },
+    { wch: 16 },
+    { wch: 16 },
+    { wch: 30 },
+    { wch: 36 },
+  ];
+  XLSX.utils.book_append_sheet(wb, walkInWs, 'ขายบัตร Walk-in');
+
   // Sheet: สรุปงบการเงิน (Financial Summary)
   const allRecords = categoryResults.flatMap((r) => r.records || []);
-  const cashTotalRevenue = allRecords
+  const seatCashTotal = allRecords
     .filter((r) => r.paymentMethod === 'cash')
     .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
-  const cashPaidRevenue = allRecords
+  const seatCashPaid = allRecords
     .filter((r) => r.paymentMethod === 'cash' && r.isPaid)
     .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
-  const transferTotalRevenue = allRecords
+  const seatTransferTotal = allRecords
     .filter((r) => r.paymentMethod !== 'cash')
     .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
-  const transferPaidRevenue = allRecords
+  const seatTransferPaid = allRecords
     .filter((r) => r.paymentMethod !== 'cash' && r.isPaid)
     .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
 
-  const paidRevenue = cashPaidRevenue + transferPaidRevenue;
-  const totalRevenue = cashTotalRevenue + transferTotalRevenue;
-  const unpaidRevenue = Math.max(0, totalRevenue - paidRevenue);
+  const walkInCash = walkInSales
+    .filter((w) => parsePaymentMethod(w.paymentMethod) === 'cash')
+    .reduce((sum, w) => sum + (w.totalAmount || 0), 0);
+  const walkInTransfer = walkInSales
+    .filter((w) => parsePaymentMethod(w.paymentMethod) !== 'cash')
+    .reduce((sum, w) => sum + (w.totalAmount || 0), 0);
+  const walkInTotal = walkInCash + walkInTransfer;
+  const walkInTicketCount = walkInSales.reduce((sum, w) => sum + (w.quantity || 0), 0);
+
+  const extraIncomeCash = incomes
+    .filter((i) => i.paymentMethod === 'cash')
+    .reduce((sum, i) => sum + (i.amount || 0), 0);
+  const extraIncomeTransfer = incomes
+    .filter((i) => i.paymentMethod !== 'cash')
+    .reduce((sum, i) => sum + (i.amount || 0), 0);
+  const extraIncomeTotal = extraIncomeCash + extraIncomeTransfer;
+
+  const cashTotalRevenue = seatCashTotal + walkInCash + extraIncomeCash;
+  const cashPaidRevenue = seatCashPaid + walkInCash + extraIncomeCash;
+  const transferTotalRevenue = seatTransferTotal + walkInTransfer + extraIncomeTransfer;
+  const transferPaidRevenue = seatTransferPaid + walkInTransfer + extraIncomeTransfer;
+
+  const seatPaidRevenue = seatCashPaid + seatTransferPaid;
+  const seatTotalRevenue = seatCashTotal + seatTransferTotal;
+  const unpaidRevenue = Math.max(0, seatTotalRevenue - seatPaidRevenue);
+  const paidRevenue = seatPaidRevenue + walkInTotal + extraIncomeTotal;
+  const totalRevenue = seatTotalRevenue + walkInTotal + extraIncomeTotal;
   const totalExpenses = expenses.reduce((sum, e) => sum + (e.amount || 0), 0);
   const netProfitPaid = paidRevenue - totalExpenses;
 
   const summaryRows: (string | number)[][] = [
     ['รายการสรุปงบการเงิน', 'จำนวนเงิน (บาท)'],
     ...(concertName ? [['ชื่องานคอนเสิร์ต / อีเวนต์', concertName]] : []),
-    ['ยอดเงินโอนทั้งหมด (Bank Transfer)', transferTotalRevenue],
+    ['ยอดเงินโอนทั้งหมด (ค่าโต๊ะ + Walk-in + รายรับเพิ่มเติม)', transferTotalRevenue],
     ['  • เงินโอนที่ยืนยันชำระแล้ว', transferPaidRevenue],
-    ['ยอดเงินสดทั้งหมด (Cash)', cashTotalRevenue],
+    ['ยอดเงินสดทั้งหมด (ค่าโต๊ะ + Walk-in + รายรับเพิ่มเติม)', cashTotalRevenue],
     ['  • เงินสดที่ยืนยันชำระแล้ว', cashPaidRevenue],
-    ['รายรับที่ยืนยันชำระแล้วรวม (เงินโอน + เงินสด)', paidRevenue],
-    ['ยอดที่รอยืนยันการชำระรวม', unpaidRevenue],
-    ['ยอดรวมทั้งหมดทุกโซน (เงินโอน + เงินสด)', totalRevenue],
+    ['รายรับค่าโต๊ะที่ยืนยันชำระแล้ว (Table Revenue)', seatPaidRevenue],
+    [`รายรับขายบัตร Walk-in (${walkInTicketCount} ใบ · โอน ${walkInTransfer} / สด ${walkInCash})`, walkInTotal],
+    ['รายรับเพิ่มเติมหลังบ้าน (ทั้งหมด)', extraIncomeTotal],
+    ['รายรับที่ยืนยันชำระแล้วรวม (ค่าโต๊ะ + Walk-in + รายรับเพิ่มเติม)', paidRevenue],
+    ['ยอดค่าโต๊ะที่รอยืนยันการชำระรวม', unpaidRevenue],
+    ['ยอดรายรับรวมทั้งหมด (ทุกช่องทาง)', totalRevenue],
     ['รายจ่ายรวมทั้งหมด', totalExpenses],
-    ['คงเหลือสุทธิ / กำไรสุทธิ (รายรับชำระแล้ว - รายจ่ายรวม)', netProfitPaid],
+    ['คงเหลือสุทธิ / กำไรสุทธิ (รายรับยืนยันชำระแล้วรวม - รายจ่ายรวม)', netProfitPaid],
   ];
   const sumWs = XLSX.utils.aoa_to_sheet(summaryRows);
-  sumWs['!cols'] = [{ wch: 52 }, { wch: 24 }];
+  sumWs['!cols'] = [{ wch: 62 }, { wch: 24 }];
   XLSX.utils.book_append_sheet(wb, sumWs, 'สรุปงบการเงิน');
 
   return wb;
@@ -1099,9 +1254,18 @@ export function generateCurrentDataExcelBytes(
   categories: CategoryConfig[],
   categoryResults: CategorySheetResult[],
   expenses: ExpenseRecord[],
-  concertName?: string
+  concertName?: string,
+  incomes: IncomeRecord[] = [],
+  walkInSales: WalkInSaleRecord[] = []
 ): Uint8Array {
-  const wb = buildCurrentDataWorkbook(categories, categoryResults, expenses, concertName);
+  const wb = buildCurrentDataWorkbook(
+    categories,
+    categoryResults,
+    expenses,
+    concertName,
+    incomes,
+    walkInSales
+  );
   const arrayBuffer = XLSX.write(wb, {
     bookType: 'xlsx',
     type: 'array',
@@ -1110,18 +1274,126 @@ export function generateCurrentDataExcelBytes(
 }
 
 /**
- * Exports all current edited SeatRecord items across categories AND all ExpenseRecord items
- * plus a Financial Summary sheet into a ready-to-use Excel (.xlsx) file.
+ * Exports all current edited SeatRecord items across categories, Walk-in Ticket Sales,
+ * IncomeRecord items, and ExpenseRecord items plus a Financial Summary sheet into Excel (.xlsx).
  */
 export function exportCurrentDataToExcel(
   categories: CategoryConfig[],
   categoryResults: CategorySheetResult[],
   expenses: ExpenseRecord[],
-  fileName = 'Seat_Bookings_And_Expenses_Updated.xlsx',
-  concertName?: string
+  fileName = 'Seat_Bookings_And_Finance_Updated.xlsx',
+  concertName?: string,
+  incomes: IncomeRecord[] = [],
+  walkInSales: WalkInSaleRecord[] = []
 ) {
-  const wb = buildCurrentDataWorkbook(categories, categoryResults, expenses, concertName);
-  XLSX.writeFile(wb, fileName);
+  const wb = buildCurrentDataWorkbook(
+    categories,
+    categoryResults,
+    expenses,
+    concertName,
+    incomes,
+    walkInSales
+  );
+  const safeFileName = fileName.toLowerCase().endsWith('.xlsx') ? fileName : `${fileName}.xlsx`;
+  XLSX.writeFile(wb, safeFileName);
+}
+
+/**
+ * Extracts WalkInSaleRecord items if the uploaded Excel workbook contains a Walk-in Ticket Sales sheet
+ */
+export function parseWalkInSalesFromWorkbook(workbook: ParsedExcelWorkbook): WalkInSaleRecord[] {
+  const walkInSheetName = workbook.sheetNames.find((name) => {
+    const n = normalizeHeader(name);
+    return n.includes('walk-in') || n.includes('walkin') || n.includes('ขายบัตร');
+  });
+
+  if (!walkInSheetName) return [];
+  const sheet = workbook.sheets[walkInSheetName];
+  if (!sheet || !sheet.rows || sheet.rows.length <= 1) return [];
+
+  const result: WalkInSaleRecord[] = [];
+  for (let r = 1; r < sheet.rows.length; r++) {
+    const row = sheet.rows[r] || [];
+    const dateVal = String(row[0] ?? '').trim();
+    const timeVal = String(row[1] ?? '').trim();
+    const qtyVal = Math.max(1, Math.floor(parseTransferAmount(row[2]) || 0));
+    const unitPriceVal = parseTransferAmount(row[3]);
+    const totalAmountVal = parseTransferAmount(row[4]);
+    const methodVal = parsePaymentMethod(row[5]);
+    const noteVal = String(row[6] ?? '').trim();
+    const slipVal = extractSlipUrl(row[7], sheet.formulaRows?.[r]?.[7]);
+
+    if (totalAmountVal <= 0 && unitPriceVal <= 0 && !noteVal) continue;
+    if (normalizeHeader(dateVal).includes('วันที่ขาย')) continue;
+
+    const finalTotal =
+      totalAmountVal > 0 ? totalAmountVal : Math.round(unitPriceVal * qtyVal * 100) / 100;
+    const finalUnit =
+      unitPriceVal > 0
+        ? unitPriceVal
+        : qtyVal > 0
+        ? Math.round((finalTotal / qtyVal) * 100) / 100
+        : 0;
+
+    result.push({
+      id: `walkin-import-${Date.now()}-${r}`,
+      quantity: qtyVal,
+      unitPrice: finalUnit,
+      totalAmount: finalTotal,
+      pricingMode: 'unit',
+      paymentMethod: methodVal,
+      saleDate: dateVal || getTodayThaiDateString(),
+      saleTime: timeVal,
+      slipUrl: slipVal,
+      customerNote: noteVal,
+      createdAt: new Date().toISOString(),
+    });
+  }
+  return result;
+}
+
+/**
+ * Extracts IncomeRecord items if the uploaded Excel workbook contains an Additional Incomes ("รายรับเพิ่มเติม") sheet
+ */
+export function parseIncomesFromWorkbook(workbook: ParsedExcelWorkbook): IncomeRecord[] {
+  const incomeSheetName = workbook.sheetNames.find((name) => {
+    const n = normalizeHeader(name);
+    return n.includes('รายรับ') || n.includes('income');
+  });
+
+  if (!incomeSheetName) return [];
+  const sheet = workbook.sheets[incomeSheetName];
+  if (!sheet || !sheet.rows || sheet.rows.length <= 1) return [];
+
+  const result: IncomeRecord[] = [];
+  for (let r = 1; r < sheet.rows.length; r++) {
+    const row = sheet.rows[r] || [];
+    const dateVal = String(row[0] ?? '').trim();
+    const titleVal = String(row[1] ?? '').trim();
+    const catVal = String(row[2] ?? '').trim();
+    const methodVal = parsePaymentMethod(row[3]);
+    const amountVal = parseTransferAmount(row[4]);
+    const noteVal = String(row[5] ?? '').trim();
+    const receiptVal = extractSlipUrl(row[6], sheet.formulaRows?.[r]?.[6]);
+
+    if (!titleVal && amountVal <= 0) continue;
+    if (normalizeHeader(titleVal).includes('รายการรายรับ')) continue;
+
+    const matchedCat = matchIncomeCategoryByText(catVal);
+    result.push({
+      id: `inc-import-${Date.now()}-${r}`,
+      incomeDate: dateVal || new Date().toLocaleDateString('th-TH'),
+      title: titleVal || `รายการรายรับที่ ${r}`,
+      category: matchedCat.id,
+      categoryLabel: catVal || matchedCat.label,
+      paymentMethod: methodVal,
+      amount: amountVal,
+      payerOrNote: noteVal,
+      receiptUrl: receiptVal,
+      createdAt: new Date().toISOString(),
+    });
+  }
+  return result;
 }
 
 /**
@@ -1306,6 +1578,15 @@ const VALID_EXPENSE_CATEGORY_IDS = new Set<ExpenseCategoryId>([
   'other',
 ]);
 
+const VALID_INCOME_CATEGORY_IDS = new Set<IncomeCategoryId>([
+  'sponsor',
+  'ticket_walkin',
+  'food_drink',
+  'merchandise',
+  'donation',
+  'other_income',
+]);
+
 const FALLBACK_DEFAULT_CATEGORIES: CategoryConfig[] = [
   { id: 'vip', name: 'VIP', sheetName: 'VIP', colorHex: '#D97706', isDefault: true },
   {
@@ -1374,6 +1655,8 @@ export function createConcertEvent(options: {
     categories,
     categoryResults,
     expenses: [],
+    incomes: [],
+    walkInSales: [],
     spreadsheetId: 'template-import',
     spreadsheetTitle,
     availableSheets,
@@ -1393,6 +1676,8 @@ function sanitizeSingleConcertData(
   categories: CategoryConfig[];
   categoryResults: CategorySheetResult[];
   expenses: ExpenseRecord[];
+  incomes: IncomeRecord[];
+  walkInSales: WalkInSaleRecord[];
   spreadsheetTitle: string;
   availableSheets: string[];
 } {
@@ -1518,7 +1803,9 @@ function sanitizeSingleConcertData(
         transferDate: String(r.transferDate ?? '').trim(),
         paymentMethod,
         slipUrl: sanitizeSafeUrl(String(r.slipUrl ?? '')),
+        slipFileId: typeof r.slipFileId === 'string' && r.slipFileId.trim() ? r.slipFileId.trim() : undefined,
         slipUrl2: sanitizeSafeUrl(String(r.slipUrl2 ?? '')),
+        slipFileId2: typeof r.slipFileId2 === 'string' && r.slipFileId2.trim() ? r.slipFileId2.trim() : undefined,
         rawPaidStatus: originalRawPaidStatus || (isPaid ? 'TRUE' : 'FALSE'),
         isPaid,
         isBooked: Boolean(r.isBooked),
@@ -1580,9 +1867,108 @@ function sanitizeSingleConcertData(
       amount,
       payeeOrNote: String(e.payeeOrNote ?? '').trim(),
       receiptUrl: sanitizeSafeUrl(String(e.receiptUrl ?? '')),
+      receiptFileId:
+        typeof e.receiptFileId === 'string' && e.receiptFileId.trim()
+          ? e.receiptFileId.trim()
+          : undefined,
       createdAt:
         typeof e.createdAt === 'string' && e.createdAt.trim()
           ? e.createdAt
+          : new Date().toISOString(),
+    });
+  }
+
+  // 4. Validate & sanitize additional incomes (backward compatible: defaults to [])
+  const rawIncomes = Array.isArray(obj.incomes) ? obj.incomes : [];
+  const seenIncomeIds = new Set<string>();
+  const sanitizedIncomes: IncomeRecord[] = [];
+
+  for (let idx = 0; idx < rawIncomes.length; idx++) {
+    const item = rawIncomes[idx];
+    if (!item || typeof item !== 'object') continue;
+    const inc = item as Record<string, unknown>;
+    const title = String(inc.title ?? '').trim();
+    const amount = Math.max(0, parseTransferAmount(inc.amount));
+    if (!title && amount <= 0) continue;
+
+    let incId = String(inc.id ?? '').trim() || `inc-restored-${Date.now()}-${idx}`;
+    if (seenIncomeIds.has(incId)) {
+      incId = `${incId}-${idx}`;
+    }
+    seenIncomeIds.add(incId);
+
+    const rawCatId = String(inc.category ?? '').trim() as IncomeCategoryId;
+    const resolvedCat = VALID_INCOME_CATEGORY_IDS.has(rawCatId)
+      ? { id: rawCatId, label: getIncomeCategoryLabel(rawCatId) }
+      : matchIncomeCategoryByText(String(inc.categoryLabel ?? rawCatId));
+
+    sanitizedIncomes.push({
+      id: incId,
+      concertId,
+      incomeDate: String(inc.incomeDate ?? '').trim() || new Date().toLocaleDateString('th-TH'),
+      title: title || `รายการรายรับที่ ${idx + 1}`,
+      category: resolvedCat.id,
+      categoryLabel: String(inc.categoryLabel ?? '').trim() || resolvedCat.label,
+      amount,
+      paymentMethod: parsePaymentMethod(inc.paymentMethod),
+      payerOrNote: String(inc.payerOrNote ?? '').trim(),
+      receiptUrl: sanitizeSafeUrl(String(inc.receiptUrl ?? '')),
+      receiptFileId:
+        typeof inc.receiptFileId === 'string' && inc.receiptFileId.trim()
+          ? inc.receiptFileId.trim()
+          : undefined,
+      createdAt:
+        typeof inc.createdAt === 'string' && inc.createdAt.trim()
+          ? inc.createdAt
+          : new Date().toISOString(),
+    });
+  }
+
+  // 5. Validate & sanitize standalone Walk-in Ticket Sales (backward compatible: defaults to [])
+  const rawWalkIns = Array.isArray(obj.walkInSales) ? obj.walkInSales : [];
+  const seenWalkInIds = new Set<string>();
+  const sanitizedWalkInSales: WalkInSaleRecord[] = [];
+
+  for (let idx = 0; idx < rawWalkIns.length; idx++) {
+    const item = rawWalkIns[idx];
+    if (!item || typeof item !== 'object') continue;
+    const w = item as Record<string, unknown>;
+    const qty = Math.max(1, Math.floor(parseTransferAmount(w.quantity) || 1));
+    const unitPrice = Math.max(0, parseTransferAmount(w.unitPrice));
+    const totalAmount = Math.max(0, parseTransferAmount(w.totalAmount));
+    const note = String(w.customerNote ?? '').trim();
+    if (totalAmount <= 0 && unitPrice <= 0 && !note) continue;
+
+    let wId = String(w.id ?? '').trim() || `walkin-restored-${Date.now()}-${idx}`;
+    if (seenWalkInIds.has(wId)) {
+      wId = `${wId}-${idx}`;
+    }
+    seenWalkInIds.add(wId);
+
+    const finalTotal =
+      totalAmount > 0 ? totalAmount : Math.round(unitPrice * qty * 100) / 100;
+    const finalUnit =
+      unitPrice > 0 ? unitPrice : qty > 0 ? Math.round((finalTotal / qty) * 100) / 100 : 0;
+
+    sanitizedWalkInSales.push({
+      id: wId,
+      concertId,
+      quantity: qty,
+      unitPrice: finalUnit,
+      totalAmount: finalTotal,
+      pricingMode: w.pricingMode === 'total' ? 'total' : 'unit',
+      paymentMethod: parsePaymentMethod(w.paymentMethod),
+      saleDate: String(w.saleDate ?? '').trim() || getTodayThaiDateString(),
+      saleTime: String(w.saleTime ?? '').trim(),
+      slipUrl: sanitizeSafeUrl(String(w.slipUrl ?? '')),
+      slipFileId:
+        typeof w.slipFileId === 'string' && w.slipFileId.trim()
+          ? w.slipFileId.trim()
+          : undefined,
+      customerNote: note,
+      createdAt:
+        typeof w.createdAt === 'string' && w.createdAt.trim()
+          ? w.createdAt
           : new Date().toISOString(),
     });
   }
@@ -1598,6 +1984,8 @@ function sanitizeSingleConcertData(
     categories: finalCategories,
     categoryResults: sanitizedCategoryResults,
     expenses: sanitizedExpenses,
+    incomes: sanitizedIncomes,
+    walkInSales: sanitizedWalkInSales,
     spreadsheetTitle,
     availableSheets,
   };
@@ -1623,10 +2011,12 @@ export function validateAndHydrateCloudState(
   const hasCategoryResults = Array.isArray(obj.categoryResults);
   const hasCategories = Array.isArray(obj.categories);
   const hasExpenses = Array.isArray(obj.expenses);
+  const hasIncomes = Array.isArray(obj.incomes);
+  const hasWalkInSales = Array.isArray(obj.walkInSales);
 
-  if (!hasConcerts && !hasCategoryResults && !hasCategories && !hasExpenses) {
+  if (!hasConcerts && !hasCategoryResults && !hasCategories && !hasExpenses && !hasIncomes && !hasWalkInSales) {
     throw new Error(
-      'ไฟล์ JSON นี้ไม่ตรงกับโครงสร้างข้อมูลของระบบจองโต๊ะ (ไม่พบ concerts, categoryResults, categories หรือ expenses)'
+      'ไฟล์ JSON นี้ไม่ตรงกับโครงสร้างข้อมูลของระบบจองโต๊ะ (ไม่พบ concerts, categoryResults, categories, expenses, incomes หรือ walkInSales)'
     );
   }
 
@@ -1663,6 +2053,8 @@ export function validateAndHydrateCloudState(
         categories: sanitized.categories,
         categoryResults: sanitized.categoryResults,
         expenses: sanitized.expenses,
+        incomes: sanitized.incomes,
+        walkInSales: sanitized.walkInSales,
         spreadsheetId: String(cObj.spreadsheetId ?? '').trim() || 'template-import',
         spreadsheetTitle: sanitized.spreadsheetTitle,
         spreadsheetUrl:
@@ -1690,6 +2082,8 @@ export function validateAndHydrateCloudState(
         categories: activeConcert.categories,
         categoryResults: activeConcert.categoryResults,
         expenses: activeConcert.expenses,
+        incomes: activeConcert.incomes,
+        walkInSales: activeConcert.walkInSales,
         spreadsheetTitle: activeConcert.spreadsheetTitle,
         availableSheets: activeConcert.availableSheets,
         updatedAt,
@@ -1712,6 +2106,8 @@ export function validateAndHydrateCloudState(
     categories: single.categories,
     categoryResults: single.categoryResults,
     expenses: single.expenses,
+    incomes: single.incomes,
+    walkInSales: single.walkInSales,
     spreadsheetId: 'template-import',
     spreadsheetTitle: single.spreadsheetTitle,
     availableSheets: single.availableSheets,
@@ -1723,6 +2119,8 @@ export function validateAndHydrateCloudState(
     categories: single.categories,
     categoryResults: single.categoryResults,
     expenses: single.expenses,
+    incomes: single.incomes,
+    walkInSales: single.walkInSales,
     spreadsheetTitle: single.spreadsheetTitle,
     availableSheets: single.availableSheets,
     updatedAt,
@@ -1747,11 +2145,16 @@ export function buildCloudSystemStateFromExcelBuffer(
   const nonSeatSheetCheck = (name: string) => {
     const n = normalizeHeader(name);
     return (
+      n.includes('รายรับ') ||
+      n.includes('income') ||
       n.includes('รายจ่าย') ||
       n.includes('ค่าใช้จ่าย') ||
       n.includes('expense') ||
       n.includes('สรุปงบ') ||
-      n.includes('summary')
+      n.includes('summary') ||
+      n.includes('walk-in') ||
+      n.includes('walkin') ||
+      n.includes('ขายบัตร')
     );
   };
 
@@ -1824,12 +2227,16 @@ export function buildCloudSystemStateFromExcelBuffer(
     parsed.sheetNames
   );
   const importedExpenses = parseExpensesFromWorkbook(parsed);
+  const importedIncomes = parseIncomesFromWorkbook(parsed);
+  const importedWalkInSales = parseWalkInSalesFromWorkbook(parsed);
 
   return validateAndHydrateCloudState(
     {
       categories: finalCategories,
       categoryResults: batch.categoryResults,
       expenses: importedExpenses,
+      incomes: importedIncomes,
+      walkInSales: importedWalkInSales,
       spreadsheetTitle: batch.spreadsheetTitle,
       availableSheets: batch.availableSheets,
       updatedAt: new Date().toISOString(),

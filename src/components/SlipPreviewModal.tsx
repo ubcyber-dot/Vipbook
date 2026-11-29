@@ -13,8 +13,14 @@ import {
   Upload,
   AlertCircle,
   Eye,
+  Cloud,
+  RefreshCw,
 } from 'lucide-react';
-import { compressImageFileToDataUrl, sanitizeSafeUrl } from '../utils/media';
+import {
+  downloadDriveImageAsBlob,
+  getDriveConnectionState,
+} from '../services/googleDriveGis';
+import { sanitizeSafeUrl, uploadImageWithDriveFallback } from '../utils/media';
 
 export interface SlipPreviewData {
   slipUrl: string;
@@ -25,8 +31,9 @@ export interface SlipPreviewData {
   amountText?: string;
   dateText?: string;
   isPaid?: boolean;
+  concertName?: string;
   onTogglePaid?: () => void;
-  onReplaceSlipUrl?: (newSlipDataUrl: string) => void;
+  onReplaceSlipUrl?: (newSlipUrl: string, fileId?: string) => void;
 }
 
 interface SlipPreviewModalProps {
@@ -102,7 +109,10 @@ export const SlipPreviewModal: React.FC<SlipPreviewModalProps> = ({
 }) => {
   const [zoom, setZoom] = useState<number>(1);
   const [rotation, setRotation] = useState<number>(0);
-  const [imgStage, setImgStage] = useState<'primary' | 'fallback' | 'iframe' | 'error'>('primary');
+  const [imgStage, setImgStage] = useState<'driveBlob' | 'primary' | 'fallback' | 'iframe' | 'error'>('primary');
+  const [driveBlobUrl, setDriveBlobUrl] = useState<string | null>(null);
+  const [isLoadingDriveBlob, setIsLoadingDriveBlob] = useState<boolean>(false);
+  const [isUploadingReplacement, setIsUploadingReplacement] = useState<boolean>(false);
 
   const safeSlipUrl = useMemo(
     () => sanitizeSafeUrl(preview?.slipUrl || ''),
@@ -114,11 +124,47 @@ export const SlipPreviewModal: React.FC<SlipPreviewModalProps> = ({
     [safeSlipUrl]
   );
 
+  // If this is a Google Drive file and Drive is connected, fetch authenticated bytes as a Blob
+  // so private `drive.file` images in Concert_App_Images always render smoothly in-app!
   useEffect(() => {
     setZoom(1);
     setRotation(0);
-    setImgStage('primary');
-  }, [safeSlipUrl]);
+
+    let revoked = false;
+    let createdObjectUrl: string | null = null;
+    setDriveBlobUrl(null);
+
+    const driveState = getDriveConnectionState();
+    if (candidates.driveFileId && driveState.connected && !driveState.needsReauth) {
+      setIsLoadingDriveBlob(true);
+      setImgStage('driveBlob');
+
+      downloadDriveImageAsBlob(candidates.driveFileId)
+        .then((blob) => {
+          if (revoked) return;
+          createdObjectUrl = URL.createObjectURL(blob);
+          setDriveBlobUrl(createdObjectUrl);
+          setImgStage('driveBlob');
+        })
+        .catch(() => {
+          if (revoked) return;
+          setImgStage('primary');
+        })
+        .finally(() => {
+          if (!revoked) setIsLoadingDriveBlob(false);
+        });
+    } else {
+      setIsLoadingDriveBlob(false);
+      setImgStage('primary');
+    }
+
+    return () => {
+      revoked = true;
+      if (createdObjectUrl) {
+        URL.revokeObjectURL(createdObjectUrl);
+      }
+    };
+  }, [safeSlipUrl, candidates.driveFileId]);
 
   useEffect(() => {
     if (!preview) return;
@@ -137,12 +183,16 @@ export const SlipPreviewModal: React.FC<SlipPreviewModalProps> = ({
 
   const accentColor = preview.accentColor || '#1E293B';
   const currentImgSrc =
-    imgStage === 'fallback' && candidates.fallbackImgUrl
+    imgStage === 'driveBlob' && driveBlobUrl
+      ? driveBlobUrl
+      : imgStage === 'fallback' && candidates.fallbackImgUrl
       ? candidates.fallbackImgUrl
       : candidates.primaryImgUrl;
 
   const handleImageError = () => {
-    if (imgStage === 'primary' && candidates.fallbackImgUrl) {
+    if (imgStage === 'driveBlob') {
+      setImgStage('primary');
+    } else if (imgStage === 'primary' && candidates.fallbackImgUrl) {
       setImgStage('fallback');
     } else if (candidates.drivePreviewEmbedUrl) {
       setImgStage('iframe');
@@ -154,12 +204,17 @@ export const SlipPreviewModal: React.FC<SlipPreviewModalProps> = ({
   const handleUploadReplacement = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || !preview.onReplaceSlipUrl) return;
+    setIsUploadingReplacement(true);
     try {
-      const dataUrl = await compressImageFileToDataUrl(file);
-      preview.onReplaceSlipUrl(dataUrl);
+      const uploaded = await uploadImageWithDriveFallback(file, {
+        concertName: preview.concertName,
+        labelPrefix: preview.title.slice(0, 28) || 'Slip',
+      });
+      preview.onReplaceSlipUrl(uploaded.url, uploaded.fileId);
     } catch (err) {
       console.error('Failed to process replacement slip image:', err);
     } finally {
+      setIsUploadingReplacement(false);
       e.target.value = '';
     }
   };
@@ -259,6 +314,12 @@ export const SlipPreviewModal: React.FC<SlipPreviewModalProps> = ({
                 วันที่/เวลา: <strong className="text-slate-800">{preview.dateText}</strong>
               </span>
             )}
+            {candidates.driveFileId && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                <Cloud className="w-3 h-3" />
+                Google Drive Folder
+              </span>
+            )}
           </div>
 
           {/* Image Manipulation Controls */}
@@ -326,7 +387,12 @@ export const SlipPreviewModal: React.FC<SlipPreviewModalProps> = ({
 
         {/* Main Image Viewport */}
         <div className="flex-1 bg-slate-900/95 overflow-auto flex items-center justify-center p-4 sm:p-6 min-h-[340px] max-h-[65vh]">
-          {imgStage === 'iframe' && candidates.drivePreviewEmbedUrl ? (
+          {isLoadingDriveBlob ? (
+            <div className="flex flex-col items-center justify-center gap-3 text-white/90 py-10">
+              <RefreshCw className="w-8 h-8 animate-spin text-emerald-400" />
+              <p className="text-xs font-bold">กำลังโหลดรูปภาพจากโฟลเดอร์ Google Drive...</p>
+            </div>
+          ) : imgStage === 'iframe' && candidates.drivePreviewEmbedUrl ? (
             <iframe
               src={candidates.drivePreviewEmbedUrl}
               title={preview.title}
@@ -394,11 +460,16 @@ export const SlipPreviewModal: React.FC<SlipPreviewModalProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             {preview.onReplaceSlipUrl && (
               <label className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-white/15 hover:bg-white/25 border border-white/25 rounded-xl cursor-pointer transition-colors">
-                <Upload className="w-3.5 h-3.5" />
-                เปลี่ยน/อัปโหลดรูปสลิปใหม่
+                {isUploadingReplacement ? (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Upload className="w-3.5 h-3.5" />
+                )}
+                {isUploadingReplacement ? 'กำลังอัปโหลด...' : 'เปลี่ยน/อัปโหลดรูปสลิปใหม่'}
                 <input
                   type="file"
                   accept="image/*"
+                  disabled={isUploadingReplacement}
                   onChange={handleUploadReplacement}
                   className="hidden"
                 />

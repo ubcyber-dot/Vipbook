@@ -14,8 +14,10 @@
   "dependencies": {
     "@google/genai": "^2.4.0",
     "@tailwindcss/vite": "^4.3.3",
+    "@types/crypto-js": "^4.2.2",
     "@types/three": "^0.187.0",
     "@vitejs/plugin-react": "^6.1.1",
+    "crypto-js": "^4.2.0",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
     "firebase": "^13.1.0",

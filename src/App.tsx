@@ -29,8 +29,10 @@ import {
   ConcertEvent,
   DriveFilterMode,
   ExpenseRecord,
+  IncomeRecord,
   SeatRecord,
   SpreadsheetFileItem,
+  WalkInSaleRecord,
 } from './types/booking';
 import {
   initAuth,
@@ -49,6 +51,7 @@ import {
 import {
   CANONICAL_EXCEL_EXPORT_FILENAME,
   CANONICAL_JSON_BACKUP_FILENAME,
+  DEFAULT_DRIVE_IMAGES_FOLDER_NAME,
   DriveConnectionState,
   DriveUploadedFile,
   connectGoogleDrive,
@@ -60,6 +63,7 @@ import {
   getDriveConnectionState,
   getStoredDriveClientId,
   listAppCreatedDriveFiles,
+  offloadBase64ImagesInConcertsToDrive,
   subscribeDriveConnection,
   uploadFileToGoogleDrive,
 } from './services/googleDriveGis';
@@ -78,6 +82,12 @@ import {
   STANDARD_TEMPLATE_HEADERS,
   validateAndHydrateCloudState,
 } from './utils/excelTemplate';
+import {
+  encryptJsonPayload,
+  getEncryptedStorageItem,
+  setEncryptedStorageItem,
+} from './utils/cryptoStorage';
+import { useAntiCopyProtection } from './utils/useAntiCopyProtection';
 import { isActiveBookedSeat } from './utils/dateAndTable';
 import { Navbar } from './components/Navbar';
 import { ConcertSelectorBar } from './components/ConcertSelectorBar';
@@ -86,6 +96,7 @@ import { LookupView } from './components/LookupView';
 import { DashboardView } from './components/DashboardView';
 import { SeatMapView } from './components/SeatMapView';
 import { BackOfficeView } from './components/BackOfficeView';
+import { WalkInSalesView } from './components/WalkInSalesView';
 import { SettingsModal } from './components/SettingsModal';
 import { ExcelTemplateImporter } from './components/ExcelTemplateImporter';
 import { GoogleDriveModal } from './components/GoogleDriveModal';
@@ -204,6 +215,25 @@ function normalizeConcertRecords(concert: ConcertEvent): ConcertEvent {
           concertId: e.concertId || cId,
         }))
       : [],
+    incomes: Array.isArray(concert.incomes)
+      ? concert.incomes.map((inc) => ({
+          ...inc,
+          concertId: inc.concertId || cId,
+          paymentMethod: parsePaymentMethod(inc.paymentMethod),
+        }))
+      : [],
+    walkInSales: Array.isArray(concert.walkInSales)
+      ? concert.walkInSales
+          .filter((s): s is WalkInSaleRecord => Boolean(s && typeof s === 'object'))
+          .map((s) => ({
+            ...s,
+            concertId: s.concertId || cId,
+            paymentMethod: parsePaymentMethod(s.paymentMethod),
+            quantity: Math.max(1, Math.round(Number(s.quantity) || 1)),
+            unitPrice: Math.max(0, Number(s.unitPrice) || 0),
+            totalAmount: Math.max(0, Number(s.totalAmount) || 0),
+          }))
+      : [],
     spreadsheetId: concert.spreadsheetId || 'template-import',
     spreadsheetTitle: concert.spreadsheetTitle || concert.name || DEFAULT_CONCERT_NAME,
     availableSheets: Array.isArray(concert.availableSheets)
@@ -213,28 +243,26 @@ function normalizeConcertRecords(concert: ConcertEvent): ConcertEvent {
 }
 
 /**
- * Loads persisted multi-concert workspace or smoothly migrates legacy single-event localStorage data
- * into a default concert so no existing bookings or expenses are ever lost.
+ * Loads persisted multi-concert workspace (transparently decrypting AES-256 localStorage
+ * or smoothly migrating legacy unencrypted localStorage data) so no bookings are ever lost.
  */
 function loadInitialConcertsState(): {
   concerts: ConcertEvent[];
   activeConcertId: string;
 } {
   try {
-    const rawConcerts = localStorage.getItem(STORAGE_KEY_CONCERTS);
-    if (rawConcerts) {
-      const parsed = JSON.parse(rawConcerts);
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        const cleanConcerts = parsed
-          .filter((c): c is ConcertEvent => Boolean(c && typeof c === 'object'))
-          .map(normalizeConcertRecords);
-        if (cleanConcerts.length > 0) {
-          const savedActiveId = localStorage.getItem(STORAGE_KEY_ACTIVE_CONCERT) || '';
-          const activeId = cleanConcerts.some((c) => c.id === savedActiveId)
-            ? savedActiveId
-            : cleanConcerts[0].id;
-          return { concerts: cleanConcerts, activeConcertId: activeId };
-        }
+    const parsed = getEncryptedStorageItem<ConcertEvent[]>(STORAGE_KEY_CONCERTS);
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      const cleanConcerts = parsed
+        .filter((c): c is ConcertEvent => Boolean(c && typeof c === 'object'))
+        .map(normalizeConcertRecords);
+      if (cleanConcerts.length > 0) {
+        const savedActiveId =
+          getEncryptedStorageItem<string>(STORAGE_KEY_ACTIVE_CONCERT) || '';
+        const activeId = cleanConcerts.some((c) => c.id === savedActiveId)
+          ? savedActiveId
+          : cleanConcerts[0].id;
+        return { concerts: cleanConcerts, activeConcertId: activeId };
       }
     }
   } catch (e) {
@@ -265,6 +293,8 @@ function loadInitialConcertsState(): {
     categories: legacyCategories,
     categoryResults: baseSession.categoryResults,
     expenses: legacyExpenses,
+    incomes: [],
+    walkInSales: [],
     spreadsheetId: legacySheetId,
     spreadsheetTitle: baseSession.spreadsheetTitle || DEFAULT_CONCERT_NAME,
     spreadsheetUrl: baseSession.spreadsheetUrl || '',
@@ -275,8 +305,8 @@ function loadInitialConcertsState(): {
   });
 
   try {
-    localStorage.setItem(STORAGE_KEY_CONCERTS, JSON.stringify([migratedConcert]));
-    localStorage.setItem(STORAGE_KEY_ACTIVE_CONCERT, migratedConcert.id);
+    setEncryptedStorageItem(STORAGE_KEY_CONCERTS, [migratedConcert]);
+    setEncryptedStorageItem(STORAGE_KEY_ACTIVE_CONCERT, migratedConcert.id);
   } catch {
     // ignore initial storage errors
   }
@@ -315,6 +345,9 @@ function getInitialLastDriveFile(): DriveUploadedFile | null {
 }
 
 export default function App() {
+  // Global client-side anti-copy & DevTools shortcut deterrence (keeps form inputs usable)
+  useAntiCopyProtection();
+
   const [activeTab, setActiveTab] = useState<ActiveTab>('lookup');
   const [seatMapCategoryFilter, setSeatMapCategoryFilter] = useState<string>('all');
 
@@ -366,6 +399,8 @@ export default function App() {
   const categories = activeConcert.categories;
   const categoryResults = activeConcert.categoryResults;
   const expenses = activeConcert.expenses;
+  const incomes = activeConcert.incomes || [];
+  const walkInSales = activeConcert.walkInSales || [];
   const spreadsheetId = activeConcert.spreadsheetId || 'template-import';
   const spreadsheetTitle = activeConcert.spreadsheetTitle || activeConcert.name;
   const spreadsheetUrl = activeConcert.spreadsheetUrl || '';
@@ -435,26 +470,26 @@ export default function App() {
     return () => unsubscribe();
   }, []);
 
-  // Safely persist all concerts and active concert selection in localStorage
+  // Safely persist all concerts and active concert selection with AES-256 encryption in localStorage
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_KEY_CONCERTS, JSON.stringify(concerts));
+      setEncryptedStorageItem(STORAGE_KEY_CONCERTS, concerts);
       setStorageWarning(null);
     } catch (e: any) {
       if (e?.name === 'QuotaExceededError') {
         setStorageWarning(
-          'พื้นที่เก็บข้อมูลในเบราว์เซอร์เต็ม (อาจเกิดจากรูปสลิปจำนวนมาก) กรุณาบันทึกไฟล์สำรองขึ้น Google Drive ทันที'
+          'พื้นที่เก็บข้อมูลในเบราว์เซอร์เต็ม (อาจเกิดจากรูปสลิปจำนวนมาก) กรุณาบันทึกไฟล์สำรองขึ้น Google Drive เพื่อย้ายรูปเข้าโฟลเดอร์ Drive ทันที'
         );
       }
-      console.error('Failed to persist concerts:', e);
+      console.error('Failed to persist encrypted concerts:', e);
     }
   }, [concerts]);
 
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_KEY_ACTIVE_CONCERT, activeConcertId);
+      setEncryptedStorageItem(STORAGE_KEY_ACTIVE_CONCERT, activeConcertId);
     } catch (e) {
-      console.error('Failed to save active concert ID:', e);
+      console.error('Failed to save encrypted active concert ID:', e);
     }
   }, [activeConcertId]);
 
@@ -603,49 +638,74 @@ export default function App() {
           ? getTimestampedCopyFilename(format)
           : getCanonicalFilename(format);
         let uploaded: DriveUploadedFile;
+        let offloadedImgCount = 0;
 
         if (format === 'xlsx') {
           const excelBytes = generateCurrentDataExcelBytes(
             categories,
             categoryResults,
             expenses,
-            activeConcert.name
+            activeConcert.name,
+            incomes,
+            walkInSales
           );
           uploaded = await uploadFileToGoogleDrive({
             filename,
             mimeType:
               'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
             content: excelBytes,
-            description: `VIP & Standard Seat Booking & Back-Office Expenses Excel Export — ${activeConcert.name}`,
+            description: `VIP & Standard Seat Booking, Walk-in & Finance Excel Export — ${activeConcert.name}`,
             existingFileId: forceNewCopy ? undefined : existingFileId,
           });
         } else {
+          // Offload any lingering Base64 images directly to Google Drive's Concert_App_Images folder
+          const offloadRes = await offloadBase64ImagesInConcertsToDrive(concerts);
+          offloadedImgCount = offloadRes.uploadedCount;
+          const cleanConcerts =
+            offloadRes.uploadedCount > 0 ? offloadRes.updatedConcerts : concerts;
+          if (offloadRes.uploadedCount > 0) {
+            setConcerts(cleanConcerts);
+          }
+
+          const activeClean =
+            cleanConcerts.find((c) => c.id === activeConcertId) || cleanConcerts[0];
+
           const payload: CloudSystemState = {
-            categories,
-            categoryResults,
-            expenses,
+            categories: activeClean?.categories || categories,
+            categoryResults: activeClean?.categoryResults || categoryResults,
+            expenses: activeClean?.expenses || expenses,
+            incomes: activeClean?.incomes || incomes,
+            walkInSales: activeClean?.walkInSales || walkInSales,
             spreadsheetTitle:
               activeConcert.name || spreadsheetTitle || 'VIP & Standard Seat Booking System',
             availableSheets,
             updatedAt: new Date().toISOString(),
-            concerts,
+            concerts: cleanConcerts,
             activeConcertId,
           };
+
+          // Encrypt JSON backup with AES-256 before uploading
+          const encryptedJson = encryptJsonPayload(payload);
+
           uploaded = await uploadFileToGoogleDrive({
             filename,
             mimeType: 'application/json',
-            content: JSON.stringify(payload, null, 2),
+            content: encryptedJson,
             description:
-              'VIP & Standard Multi-Concert Seat Booking System Complete JSON Backup',
+              'VIP & Standard Multi-Concert Seat Booking & Walk-in Encrypted JSON Backup (AES-256)',
             existingFileId: forceNewCopy ? undefined : existingFileId,
           });
         }
 
         setLastDriveFile(uploaded);
+        const offloadNote =
+          offloadedImgCount > 0
+            ? ` · ย้ายรูป ${offloadedImgCount} ไฟล์เข้าโฟลเดอร์ ${DEFAULT_DRIVE_IMAGES_FOLDER_NAME}`
+            : '';
         setDriveSuccessNotice(
           existingFileId && !forceNewCopy
-            ? `อัปเดตไฟล์เดิม "${uploaded.name}" บน Google Drive เรียบร้อยแล้ว`
-            : `บันทึกไฟล์ใหม่ "${uploaded.name}" ขึ้น Google Drive เรียบร้อยแล้ว`
+            ? `อัปเดตไฟล์เดิม "${uploaded.name}" บน Google Drive เรียบร้อยแล้ว${format === 'json' ? ' (เข้ารหัส AES-256)' : ''}${offloadNote}`
+            : `บันทึกไฟล์ใหม่ "${uploaded.name}" ขึ้น Google Drive เรียบร้อยแล้ว${format === 'json' ? ' (เข้ารหัส AES-256)' : ''}${offloadNote}`
         );
       } catch (err: any) {
         setDriveError(
@@ -659,6 +719,8 @@ export default function App() {
       categories,
       categoryResults,
       expenses,
+      incomes,
+      walkInSales,
       activeConcert.name,
       spreadsheetTitle,
       availableSheets,
@@ -744,6 +806,8 @@ export default function App() {
             categories: hydrated.categories,
             categoryResults: hydrated.categoryResults,
             expenses: hydrated.expenses,
+            incomes: hydrated.incomes || [],
+            walkInSales: hydrated.walkInSales || [],
             spreadsheetId: 'template-import',
             spreadsheetTitle:
               hydrated.spreadsheetTitle || `โหลดจาก Google Drive (${sourceFile.name})`,
@@ -770,6 +834,8 @@ export default function App() {
             categories: hydrated.categories,
             categoryResults: hydrated.categoryResults,
             expenses: hydrated.expenses,
+            incomes: hydrated.incomes || [],
+            walkInSales: hydrated.walkInSales || [],
             spreadsheetId: 'template-import',
             spreadsheetTitle:
               hydrated.spreadsheetTitle || `โหลดจาก Google Drive (${sourceFile.name})`,
@@ -984,7 +1050,9 @@ export default function App() {
     sheets: TemplateSheetPayload[],
     title?: string,
     availSheets?: string[],
-    importedExpenses?: ExpenseRecord[]
+    importedExpenses?: ExpenseRecord[],
+    importedIncomes?: IncomeRecord[],
+    importedWalkInSales?: WalkInSaleRecord[]
   ) => {
     setIsLoadingData(true);
     setDataError(null);
@@ -1008,6 +1076,14 @@ export default function App() {
             importedExpenses && importedExpenses.length > 0
               ? importedExpenses.map((e) => ({ ...e, concertId: concert.id }))
               : concert.expenses,
+          incomes:
+            importedIncomes && importedIncomes.length > 0
+              ? importedIncomes.map((inc) => ({ ...inc, concertId: concert.id }))
+              : concert.incomes || [],
+          walkInSales:
+            importedWalkInSales && importedWalkInSales.length > 0
+              ? importedWalkInSales.map((s) => ({ ...s, concertId: concert.id }))
+              : concert.walkInSales || [],
           lastSyncedAt: res.fetchedAt || new Date().toISOString(),
         })
       );
@@ -1363,9 +1439,129 @@ export default function App() {
     [updateActiveConcert]
   );
 
+  const handleAddIncome = useCallback(
+    (incomeInput: Omit<IncomeRecord, 'id' | 'createdAt'>) => {
+      const newInc: IncomeRecord = {
+        ...incomeInput,
+        concertId: activeConcertId,
+        paymentMethod: parsePaymentMethod(incomeInput.paymentMethod),
+        id: `inc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        createdAt: new Date().toISOString(),
+      };
+      updateActiveConcert((concert) => ({
+        ...concert,
+        incomes: [newInc, ...(concert.incomes || [])],
+      }));
+    },
+    [activeConcertId, updateActiveConcert]
+  );
+
+  const handleUpdateIncome = useCallback(
+    (updatedInc: IncomeRecord) => {
+      updateActiveConcert((concert) => ({
+        ...concert,
+        incomes: (concert.incomes || []).map((item) =>
+          item.id === updatedInc.id
+            ? {
+                ...updatedInc,
+                concertId: concert.id,
+                paymentMethod: parsePaymentMethod(updatedInc.paymentMethod),
+              }
+            : item
+        ),
+      }));
+    },
+    [updateActiveConcert]
+  );
+
+  const handleDeleteIncome = useCallback(
+    (incomeId: string) => {
+      updateActiveConcert((concert) => ({
+        ...concert,
+        incomes: (concert.incomes || []).filter((item) => item.id !== incomeId),
+      }));
+    },
+    [updateActiveConcert]
+  );
+
+  // Standalone Walk-in Ticket Sales CRUD (strictly isolated per active concert)
+  const handleAddWalkInSale = useCallback(
+    (saleInput: Omit<WalkInSaleRecord, 'id' | 'createdAt'>) => {
+      const qty = Math.max(1, Math.round(Number(saleInput.quantity) || 1));
+      const totalAmount = Math.max(0, Number(saleInput.totalAmount) || 0);
+      const unitPrice =
+        Number(saleInput.unitPrice) >= 0
+          ? Number(saleInput.unitPrice)
+          : qty > 0
+          ? Number((totalAmount / qty).toFixed(2))
+          : 0;
+      const newSale: WalkInSaleRecord = {
+        ...saleInput,
+        concertId: activeConcertId,
+        quantity: qty,
+        unitPrice,
+        totalAmount,
+        paymentMethod: parsePaymentMethod(saleInput.paymentMethod),
+        id: `walkin-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        createdAt: new Date().toISOString(),
+      };
+      updateActiveConcert((concert) => ({
+        ...concert,
+        lastSyncedAt: new Date().toISOString(),
+        walkInSales: [newSale, ...(concert.walkInSales || [])],
+      }));
+    },
+    [activeConcertId, updateActiveConcert]
+  );
+
+  const handleUpdateWalkInSale = useCallback(
+    (updatedSale: WalkInSaleRecord) => {
+      updateActiveConcert((concert) => ({
+        ...concert,
+        lastSyncedAt: new Date().toISOString(),
+        walkInSales: (concert.walkInSales || []).map((item) =>
+          item.id === updatedSale.id
+            ? {
+                ...updatedSale,
+                concertId: concert.id,
+                paymentMethod: parsePaymentMethod(updatedSale.paymentMethod),
+                quantity: Math.max(1, Math.round(Number(updatedSale.quantity) || 1)),
+                unitPrice: Math.max(0, Number(updatedSale.unitPrice) || 0),
+                totalAmount: Math.max(0, Number(updatedSale.totalAmount) || 0),
+              }
+            : item
+        ),
+      }));
+    },
+    [updateActiveConcert]
+  );
+
+  const handleDeleteWalkInSale = useCallback(
+    (saleId: string) => {
+      updateActiveConcert((concert) => ({
+        ...concert,
+        lastSyncedAt: new Date().toISOString(),
+        walkInSales: (concert.walkInSales || []).filter((item) => item.id !== saleId),
+      }));
+    },
+    [updateActiveConcert]
+  );
+
   const handleExportExcel = useCallback(() => {
-    exportCurrentDataToExcel(categories, categoryResults, expenses, activeConcert.name);
-  }, [categories, categoryResults, expenses, activeConcert.name]);
+    const safeName = (activeConcert.name || 'Seat_Bookings')
+      .replace(/[\\/?*[\]:<>|"]/g, '')
+      .trim()
+      .slice(0, 60);
+    exportCurrentDataToExcel(
+      categories,
+      categoryResults,
+      expenses,
+      `${safeName || 'Seat_Bookings_And_Finance'}.xlsx`,
+      activeConcert.name,
+      incomes,
+      walkInSales
+    );
+  }, [categories, categoryResults, expenses, incomes, walkInSales, activeConcert.name]);
 
   /**
    * Reconciles categoryResults whenever categories are added, renamed, or deleted in SettingsModal
@@ -2103,6 +2299,8 @@ export default function App() {
                 categories={categories}
                 categoryResults={categoryResults}
                 expenses={expenses}
+                incomes={incomes}
+                walkInSales={walkInSales}
                 isLoading={isLoadingData}
                 onRefresh={() => {
                   if (spreadsheetId === 'template-import') {
@@ -2113,6 +2311,7 @@ export default function App() {
                 }}
                 onOpenSettings={() => setIsSettingsOpen(true)}
                 onOpenBackOffice={() => setActiveTab('backoffice')}
+                onOpenWalkIn={() => setActiveTab('walkin')}
                 onExportExcel={handleExportExcel}
                 onInspectCategoryInSeatMap={(categoryId) => {
                   setSeatMapCategoryFilter(categoryId);
@@ -2144,15 +2343,35 @@ export default function App() {
               />
             )}
 
+            {activeTab === 'walkin' && (
+              <WalkInSalesView
+                key={`walkin-${activeConcert.id}`}
+                walkInSales={walkInSales}
+                concertName={activeConcert.name}
+                concertEventDate={activeConcert.eventDate}
+                concertDefaultPrice={activeConcert.defaultPrice}
+                onAddWalkInSale={handleAddWalkInSale}
+                onUpdateWalkInSale={handleUpdateWalkInSale}
+                onDeleteWalkInSale={handleDeleteWalkInSale}
+                onOpenDriveModal={() => setIsDriveModalOpen(true)}
+              />
+            )}
+
             {activeTab === 'backoffice' && (
               <BackOfficeView
                 key={`backoffice-${activeConcert.id}`}
                 records={allRecords}
                 categories={categories}
                 expenses={expenses}
+                incomes={incomes}
+                walkInSales={walkInSales}
+                concertName={activeConcert.name}
                 onAddExpense={handleAddExpense}
                 onUpdateExpense={handleUpdateExpense}
                 onDeleteExpense={handleDeleteExpense}
+                onAddIncome={handleAddIncome}
+                onUpdateIncome={handleUpdateIncome}
+                onDeleteIncome={handleDeleteIncome}
                 onUpdateRecord={handleUpdateRecord}
                 onAddRecord={handleAddRecord}
                 onAddMultipleRecords={handleAddMultipleRecords}
@@ -2247,6 +2466,8 @@ export default function App() {
         categories={categories}
         categoryResults={categoryResults}
         expenses={expenses}
+        incomes={incomes}
+        walkInSales={walkInSales}
         spreadsheetTitle={spreadsheetTitle}
         availableSheets={availableSheets}
         concerts={concerts}
@@ -2259,6 +2480,7 @@ export default function App() {
           setDriveError(null);
         }}
         onRestoreCloudState={handleRestoreFromGoogleDrive}
+        onConcertsImagesOffloaded={(updatedConcerts) => setConcerts(updatedConcerts)}
       />
 
       {/* Global Table Move / Swap Modal */}

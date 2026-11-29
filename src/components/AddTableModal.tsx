@@ -29,7 +29,7 @@ import {
   isoDateToThaiInputString,
   parseBookingDay,
 } from '../utils/dateAndTable';
-import { compressImageFileToDataUrl, sanitizeSafeUrl } from '../utils/media';
+import { sanitizeSafeUrl, uploadImageWithDriveFallback } from '../utils/media';
 import { SlipPreviewModal } from './SlipPreviewModal';
 import { CustomAmountInput } from './CustomAmountInput';
 
@@ -131,7 +131,10 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
   const [transferDate, setTransferDate] = useState<string>('');
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('transfer');
   const [slipUrl, setSlipUrl] = useState<string>('');
+  const [slipFileId, setSlipFileId] = useState<string | undefined>(undefined);
   const [slipUrl2, setSlipUrl2] = useState<string>('');
+  const [slipFileId2, setSlipFileId2] = useState<string | undefined>(undefined);
+  const [uploadingSlipSlot, setUploadingSlipSlot] = useState<1 | 2 | null>(null);
   const [isPaid, setIsPaid] = useState<boolean>(false);
   const [note, setNote] = useState<string>('');
   const [previewingSlipSlot, setPreviewingSlipSlot] = useState<1 | 2 | null>(null);
@@ -208,7 +211,9 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
     setPaymentMethod('transfer');
     setBatchPaymentMethod('transfer');
     setSlipUrl('');
+    setSlipFileId(undefined);
     setSlipUrl2('');
+    setSlipFileId2(undefined);
     setIsPaid(false);
     setNote('');
     setBatchNote('');
@@ -305,13 +310,18 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
   const handleSlipUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setUploadingSlipSlot(1);
     try {
-      const dataUrl = await compressImageFileToDataUrl(file);
-      setSlipUrl(dataUrl);
+      const uploaded = await uploadImageWithDriveFallback(file, {
+        labelPrefix: `Slip1_${tableNumber.trim() || selectedCategory.name}`,
+      });
+      setSlipUrl(uploaded.url);
+      setSlipFileId(uploaded.fileId);
       setMarkAsBooked(true);
     } catch (err) {
       console.error('Failed to process slip 1 image:', err);
     } finally {
+      setUploadingSlipSlot(null);
       e.target.value = '';
     }
   };
@@ -319,13 +329,18 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
   const handleSlip2Upload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setUploadingSlipSlot(2);
     try {
-      const dataUrl = await compressImageFileToDataUrl(file);
-      setSlipUrl2(dataUrl);
+      const uploaded = await uploadImageWithDriveFallback(file, {
+        labelPrefix: `Slip2_${tableNumber.trim() || selectedCategory.name}`,
+      });
+      setSlipUrl2(uploaded.url);
+      setSlipFileId2(uploaded.fileId);
       setMarkAsBooked(true);
     } catch (err) {
       console.error('Failed to process slip 2 image:', err);
     } finally {
+      setUploadingSlipSlot(null);
       e.target.value = '';
     }
   };
@@ -367,7 +382,9 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
       transferDate: effectiveTransferDate,
       paymentMethod: markAsBooked ? paymentMethod : 'transfer',
       slipUrl: markAsBooked ? sanitizeSafeUrl(slipUrl) : '',
+      slipFileId: markAsBooked ? slipFileId : undefined,
       slipUrl2: markAsBooked ? sanitizeSafeUrl(slipUrl2) : '',
+      slipFileId2: markAsBooked ? slipFileId2 : undefined,
       rawPaidStatus: markAsBooked && isPaid ? 'TRUE' : 'FALSE',
       isPaid: markAsBooked ? isPaid : false,
       isBooked: markAsBooked,
@@ -857,10 +874,11 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
                         />
                         <label className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border-2 border-slate-300 rounded-xl cursor-pointer shrink-0">
                           <Upload className="w-3.5 h-3.5" />
-                          แนบสลิป 1
+                          {uploadingSlipSlot === 1 ? 'กำลังอัปโหลด...' : 'แนบสลิป 1'}
                           <input
                             type="file"
                             accept="image/*"
+                            disabled={uploadingSlipSlot === 1}
                             onChange={handleSlipUpload}
                             className="hidden"
                           />
@@ -896,10 +914,11 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
                         />
                         <label className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border-2 border-slate-300 rounded-xl cursor-pointer shrink-0">
                           <Upload className="w-3.5 h-3.5" />
-                          แนบสลิป 2
+                          {uploadingSlipSlot === 2 ? 'กำลังอัปโหลด...' : 'แนบสลิป 2'}
                           <input
                             type="file"
                             accept="image/*"
+                            disabled={uploadingSlipSlot === 2}
                             onChange={handleSlip2Upload}
                             className="hidden"
                           />

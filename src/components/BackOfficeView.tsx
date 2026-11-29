@@ -35,15 +35,21 @@ import {
   CategoryConfig,
   ExpenseCategoryId,
   ExpenseRecord,
+  IncomeCategoryId,
+  IncomeRecord,
+  PaymentMethod,
   SeatRecord,
+  WalkInSaleRecord,
 } from '../types/booking';
 import {
   EXPENSE_CATEGORY_OPTIONS,
   getExpenseCategoryLabel,
+  INCOME_CATEGORY_OPTIONS,
+  getIncomeCategoryLabel,
   buildUpdatedSeatRecord,
   parsePaymentMethod,
 } from '../utils/excelTemplate';
-import { compressImageFileToDataUrl, sanitizeSafeUrl } from '../utils/media';
+import { sanitizeSafeUrl, uploadImageWithDriveFallback } from '../utils/media';
 import { DriveConnectionState, DriveUploadedFile } from '../services/googleDriveGis';
 import { formatBaht, formatNowCheckInTimestamp } from './BookingCard';
 import { formatPercent } from './DashboardView';
@@ -64,9 +70,15 @@ interface BackOfficeViewProps {
   records: SeatRecord[];
   categories: CategoryConfig[];
   expenses: ExpenseRecord[];
+  incomes: IncomeRecord[];
+  walkInSales?: WalkInSaleRecord[];
+  concertName?: string;
   onAddExpense: (expense: Omit<ExpenseRecord, 'id' | 'createdAt'>) => void;
   onUpdateExpense: (expense: ExpenseRecord) => void;
   onDeleteExpense: (expenseId: string) => void;
+  onAddIncome: (income: Omit<IncomeRecord, 'id' | 'createdAt'>) => void;
+  onUpdateIncome: (income: IncomeRecord) => void;
+  onDeleteIncome: (incomeId: string) => void;
   onUpdateRecord: (updated: SeatRecord) => void;
   onAddRecord: (categoryId: string, record: SeatRecord) => void;
   onAddMultipleRecords?: (categoryId: string, records: SeatRecord[]) => void;
@@ -91,15 +103,23 @@ type ActiveSlipTarget =
   | { type: 'seat'; seatId: string; slot: 1 | 2 }
   | { type: 'expense'; expenseId: string }
   | { type: 'draft-expense' }
+  | { type: 'income'; incomeId: string }
+  | { type: 'draft-income' }
   | null;
 
 export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
   records,
   categories,
   expenses,
+  incomes,
+  walkInSales = [],
+  concertName,
   onAddExpense,
   onUpdateExpense,
   onDeleteExpense,
+  onAddIncome,
+  onUpdateIncome,
+  onDeleteIncome,
   onUpdateRecord,
   onAddRecord,
   onAddMultipleRecords,
@@ -119,7 +139,23 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
   onLoadFromDrive,
   concertDefaultPrice,
 }) => {
-  const [subTab, setSubTab] = useState<'expenses' | 'bookings' | 'daily'>('expenses');
+  const [subTab, setSubTab] = useState<'incomes' | 'expenses' | 'bookings' | 'daily'>('incomes');
+
+  // Income Form State
+  const [editingIncomeId, setEditingIncomeId] = useState<string | null>(null);
+  const [incTitle, setIncTitle] = useState('');
+  const [incCategory, setIncCategory] = useState<IncomeCategoryId>('sponsor');
+  const [incPaymentMethod, setIncPaymentMethod] = useState<PaymentMethod>('transfer');
+  const [incAmountStr, setIncAmountStr] = useState('');
+  const [incDate, setIncDate] = useState(() => new Date().toLocaleDateString('th-TH'));
+  const [incPayer, setIncPayer] = useState('');
+  const [incReceiptUrl, setIncReceiptUrl] = useState('');
+  const [incReceiptFileId, setIncReceiptFileId] = useState<string | undefined>(undefined);
+  const [isUploadingIncReceipt, setIsUploadingIncReceipt] = useState(false);
+  const [incFormError, setIncFormError] = useState<string | null>(null);
+  const [incomeFilterCat, setIncomeFilterCat] = useState<string>('all');
+  const [incomeFilterMethod, setIncomeFilterMethod] = useState<'all' | 'transfer' | 'cash'>('all');
+  const [incomeSearch, setIncomeSearch] = useState('');
 
   // Expense Form State
   const [editingExpenseId, setEditingExpenseId] = useState<string | null>(null);
@@ -129,11 +165,14 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
   const [expDate, setExpDate] = useState(() => new Date().toLocaleDateString('th-TH'));
   const [expPayee, setExpPayee] = useState('');
   const [expReceiptUrl, setExpReceiptUrl] = useState('');
+  const [expReceiptFileId, setExpReceiptFileId] = useState<string | undefined>(undefined);
+  const [isUploadingExpReceipt, setIsUploadingExpReceipt] = useState(false);
   const [expFormError, setExpFormError] = useState<string | null>(null);
   const [expenseFilterCat, setExpenseFilterCat] = useState<string>('all');
   const [expenseSearch, setExpenseSearch] = useState('');
 
   // Inline 2-click Delete Confirmation States (prevents accidental single-click data loss)
+  const [confirmDeleteIncomeId, setConfirmDeleteIncomeId] = useState<string | null>(null);
   const [confirmDeleteExpenseId, setConfirmDeleteExpenseId] = useState<string | null>(null);
   const [confirmDeleteSeatId, setConfirmDeleteSeatId] = useState<string | null>(null);
 
@@ -171,6 +210,12 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
 
   // Auto-clear delete confirmations after 4 seconds
   useEffect(() => {
+    if (!confirmDeleteIncomeId) return;
+    const t = window.setTimeout(() => setConfirmDeleteIncomeId(null), 4000);
+    return () => window.clearTimeout(t);
+  }, [confirmDeleteIncomeId]);
+
+  useEffect(() => {
     if (!confirmDeleteExpenseId) return;
     const t = window.setTimeout(() => setConfirmDeleteExpenseId(null), 4000);
     return () => window.clearTimeout(t);
@@ -195,9 +240,42 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
     [records, activeEditSeatId]
   );
 
-  // Derive activeSlipPreview dynamically from live records/expenses so toggling Paid or replacing slip never uses stale closures!
+  // Derive activeSlipPreview dynamically from live records/incomes/expenses so toggling Paid or replacing slip never uses stale closures!
   const activeSlipPreview: SlipPreviewData | null = useMemo(() => {
     if (!activeSlipTarget) return null;
+
+    if (activeSlipTarget.type === 'draft-income') {
+      if (!incReceiptUrl) return null;
+      return {
+        slipUrl: incReceiptUrl,
+        title: incTitle || 'ตัวอย่างหลักฐาน / สลิปรายรับ',
+        badgeText: `${getIncomeCategoryLabel(incCategory)} · ${incPaymentMethod === 'cash' ? 'เงินสด' : 'เงินโอน'}`,
+        accentColor: '#059669',
+        amountText: incAmountStr ? `${incAmountStr} บาท` : undefined,
+        dateText: incDate,
+        onReplaceSlipUrl: (newUrl) => setIncReceiptUrl(newUrl),
+      };
+    }
+
+    if (activeSlipTarget.type === 'income') {
+      const inc = incomes.find((item) => item.id === activeSlipTarget.incomeId);
+      if (!inc || !inc.receiptUrl) return null;
+      const catOpt = INCOME_CATEGORY_OPTIONS.find((c) => c.id === inc.category);
+      return {
+        slipUrl: inc.receiptUrl,
+        title: `หลักฐาน/สลิปรายรับ — ${inc.title}`,
+        subtitle: inc.payerOrNote ? `ผู้จ่าย/แหล่งที่มา: ${inc.payerOrNote}` : undefined,
+        badgeText: `${inc.categoryLabel} · ${parsePaymentMethod(inc.paymentMethod) === 'cash' ? 'เงินสด' : 'เงินโอน'}`,
+        accentColor: catOpt?.colorHex || '#059669',
+        amountText: formatBaht(inc.amount),
+        dateText: inc.incomeDate || '-',
+        onReplaceSlipUrl: (newUrl) =>
+          onUpdateIncome({
+            ...inc,
+            receiptUrl: newUrl,
+          }),
+      };
+    }
 
     if (activeSlipTarget.type === 'draft-expense') {
       if (!expReceiptUrl) return null;
@@ -271,39 +349,79 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
   }, [
     activeSlipTarget,
     records,
+    incomes,
     expenses,
     categoryColorMap,
+    incReceiptUrl,
+    incTitle,
+    incCategory,
+    incPaymentMethod,
+    incAmountStr,
+    incDate,
     expReceiptUrl,
     expTitle,
     expCategory,
     expAmountStr,
     expDate,
     onUpdateRecord,
+    onUpdateIncome,
     onUpdateExpense,
   ]);
 
-  // Financial Calculations (with Cash vs Bank Transfer breakdown)
+  // Financial Calculations (Seat Bookings + Walk-in Ticket Sales + Additional Back-Office Incomes)
   const financialStats = useMemo(() => {
-    const paidIncome = records
+    const seatPaidIncome = records
       .filter((r) => r.isPaid)
       .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
     const unpaidIncome = records
       .filter((r) => !r.isPaid)
       .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
-    const totalIncome = paidIncome + unpaidIncome;
+    const seatTotalIncome = seatPaidIncome + unpaidIncome;
 
-    const cashTotalIncome = records
+    const walkInCash = walkInSales
+      .filter((w) => parsePaymentMethod(w.paymentMethod) === 'cash')
+      .reduce((sum, w) => sum + (w.totalAmount || 0), 0);
+    const walkInTransfer = walkInSales
+      .filter((w) => parsePaymentMethod(w.paymentMethod) === 'transfer')
+      .reduce((sum, w) => sum + (w.totalAmount || 0), 0);
+    const walkInTotal = walkInCash + walkInTransfer;
+    const walkInTicketCount = walkInSales.reduce((sum, w) => sum + (w.quantity || 0), 0);
+
+    const otherIncomeCash = incomes
+      .filter((i) => parsePaymentMethod(i.paymentMethod) === 'cash')
+      .reduce((sum, i) => sum + (i.amount || 0), 0);
+    const otherIncomeTransfer = incomes
+      .filter((i) => parsePaymentMethod(i.paymentMethod) === 'transfer')
+      .reduce((sum, i) => sum + (i.amount || 0), 0);
+    const otherIncomeTotal = otherIncomeCash + otherIncomeTransfer;
+    const otherIncomeCashCount = incomes.filter(
+      (i) => parsePaymentMethod(i.paymentMethod) === 'cash'
+    ).length;
+    const otherIncomeTransferCount = incomes.filter(
+      (i) => parsePaymentMethod(i.paymentMethod) === 'transfer'
+    ).length;
+
+    const paidIncome = seatPaidIncome + walkInTotal + otherIncomeTotal;
+    const totalIncome = seatTotalIncome + walkInTotal + otherIncomeTotal;
+
+    const seatCashTotal = records
       .filter((r) => parsePaymentMethod(r.paymentMethod) === 'cash')
       .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
-    const cashPaidIncome = records
+    const seatCashPaid = records
       .filter((r) => r.isPaid && parsePaymentMethod(r.paymentMethod) === 'cash')
       .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
-    const transferTotalIncome = records
+    const seatTransferTotal = records
       .filter((r) => parsePaymentMethod(r.paymentMethod) === 'transfer')
       .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
-    const transferPaidIncome = records
+    const seatTransferPaid = records
       .filter((r) => r.isPaid && parsePaymentMethod(r.paymentMethod) === 'transfer')
       .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
+
+    const cashTotalIncome = seatCashTotal + walkInCash + otherIncomeCash;
+    const cashPaidIncome = seatCashPaid + walkInCash + otherIncomeCash;
+    const transferTotalIncome = seatTransferTotal + walkInTransfer + otherIncomeTransfer;
+    const transferPaidIncome = seatTransferPaid + walkInTransfer + otherIncomeTransfer;
+
     const cashCount = records.filter(
       (r) => isActiveBookedSeat(r) && parsePaymentMethod(r.paymentMethod) === 'cash'
     ).length;
@@ -313,6 +431,16 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
 
     const totalExpense = expenses.reduce((sum, e) => sum + (e.amount || 0), 0);
     const netProfit = paidIncome - totalExpense;
+
+    const byIncomeCategory = INCOME_CATEGORY_OPTIONS.map((opt) => {
+      const items = incomes.filter((i) => i.category === opt.id);
+      const sum = items.reduce((acc, i) => acc + (i.amount || 0), 0);
+      return {
+        ...opt,
+        count: items.length,
+        amount: sum,
+      };
+    });
 
     const byExpenseCategory = EXPENSE_CATEGORY_OPTIONS.map((opt) => {
       const items = expenses.filter((e) => e.category === opt.id);
@@ -325,6 +453,17 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
     });
 
     return {
+      seatPaidIncome,
+      seatTotalIncome,
+      walkInTotal,
+      walkInCash,
+      walkInTransfer,
+      walkInTicketCount,
+      otherIncomeTotal,
+      otherIncomeCash,
+      otherIncomeTransfer,
+      otherIncomeCashCount,
+      otherIncomeTransferCount,
       paidIncome,
       unpaidIncome,
       totalIncome,
@@ -336,9 +475,31 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
       transferCount,
       totalExpense,
       netProfit,
+      byIncomeCategory,
       byExpenseCategory,
     };
-  }, [records, expenses]);
+  }, [records, walkInSales, incomes, expenses]);
+
+  // Filtered Additional Incomes
+  const filteredIncomes = useMemo(() => {
+    const q = incomeSearch.trim().toLowerCase();
+    return incomes.filter((inc) => {
+      if (incomeFilterCat !== 'all' && inc.category !== incomeFilterCat) return false;
+      if (
+        incomeFilterMethod !== 'all' &&
+        parsePaymentMethod(inc.paymentMethod) !== incomeFilterMethod
+      ) {
+        return false;
+      }
+      if (q) {
+        const matchTitle = inc.title.toLowerCase().includes(q);
+        const matchPayer = inc.payerOrNote.toLowerCase().includes(q);
+        const matchCat = inc.categoryLabel.toLowerCase().includes(q);
+        if (!matchTitle && !matchPayer && !matchCat) return false;
+      }
+      return true;
+    });
+  }, [incomes, incomeFilterCat, incomeFilterMethod, incomeSearch]);
 
   // Filtered Expenses
   const filteredExpenses = useMemo(() => {
@@ -381,6 +542,123 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
     });
   }, [records, tableFilterCat, tableCheckInFilter, tablePaymentFilter, tableSearch]);
 
+  const resetIncomeForm = () => {
+    setEditingIncomeId(null);
+    setIncTitle('');
+    setIncCategory('sponsor');
+    setIncPaymentMethod('transfer');
+    setIncAmountStr('');
+    setIncDate(new Date().toLocaleDateString('th-TH'));
+    setIncPayer('');
+    setIncReceiptUrl('');
+    setIncReceiptFileId(undefined);
+    setIncFormError(null);
+  };
+
+  const handleIncomeSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    setIncFormError(null);
+
+    const trimmedTitle = incTitle.trim();
+    if (!trimmedTitle) {
+      setIncFormError('กรุณาระบุชื่อรายการรายรับ');
+      return;
+    }
+
+    const cleanedAmountStr = String(incAmountStr).replace(/[,฿\s]|บาท/gi, '').trim();
+    const numericAmount = cleanedAmountStr === '' ? NaN : Number(cleanedAmountStr);
+    if (!Number.isFinite(numericAmount) || numericAmount < 0) {
+      setIncFormError('กรุณาระบุจำนวนเงินที่ถูกต้อง (ตัวเลขตั้งแต่ 0 ขึ้นไป)');
+      return;
+    }
+
+    const trimmedReceipt = incReceiptUrl.trim();
+    const sanitizedReceipt = sanitizeSafeUrl(trimmedReceipt);
+    if (trimmedReceipt && !sanitizedReceipt) {
+      setIncFormError('ลิงก์หลักฐานไม่ถูกต้อง (ต้องขึ้นต้นด้วย https://, http:// หรือแนบรูปภาพ)');
+      return;
+    }
+
+    const categoryLabel = getIncomeCategoryLabel(incCategory);
+
+    if (editingIncomeId) {
+      const existing = incomes.find((item) => item.id === editingIncomeId);
+      if (existing) {
+        onUpdateIncome({
+          ...existing,
+          title: trimmedTitle,
+          category: incCategory,
+          categoryLabel,
+          paymentMethod: incPaymentMethod,
+          amount: numericAmount,
+          incomeDate: incDate.trim() || new Date().toLocaleDateString('th-TH'),
+          payerOrNote: incPayer.trim(),
+          receiptUrl: sanitizedReceipt,
+          receiptFileId: sanitizedReceipt ? incReceiptFileId : undefined,
+        });
+      }
+    } else {
+      onAddIncome({
+        title: trimmedTitle,
+        category: incCategory,
+        categoryLabel,
+        paymentMethod: incPaymentMethod,
+        amount: numericAmount,
+        incomeDate: incDate.trim() || new Date().toLocaleDateString('th-TH'),
+        payerOrNote: incPayer.trim(),
+        receiptUrl: sanitizedReceipt,
+        receiptFileId: sanitizedReceipt ? incReceiptFileId : undefined,
+      });
+    }
+
+    resetIncomeForm();
+  };
+
+  const handleStartEditIncome = (inc: IncomeRecord) => {
+    setEditingIncomeId(inc.id);
+    setIncTitle(inc.title);
+    setIncCategory(inc.category);
+    setIncPaymentMethod(parsePaymentMethod(inc.paymentMethod));
+    setIncAmountStr(String(inc.amount));
+    setIncDate(inc.incomeDate);
+    setIncPayer(inc.payerOrNote);
+    setIncReceiptUrl(inc.receiptUrl);
+    setIncReceiptFileId(inc.receiptFileId);
+    setIncFormError(null);
+  };
+
+  const handleDeleteIncomeClick = (incomeId: string) => {
+    if (confirmDeleteIncomeId !== incomeId) {
+      setConfirmDeleteIncomeId(incomeId);
+      return;
+    }
+    setConfirmDeleteIncomeId(null);
+    if (editingIncomeId === incomeId) {
+      resetIncomeForm();
+    }
+    onDeleteIncome(incomeId);
+  };
+
+  const handleIncomeReceiptUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setIncFormError(null);
+    setIsUploadingIncReceipt(true);
+    try {
+      const uploaded = await uploadImageWithDriveFallback(file, {
+        concertName,
+        labelPrefix: `Income_${incTitle.trim().slice(0, 20) || 'Receipt'}`,
+      });
+      setIncReceiptUrl(uploaded.url);
+      setIncReceiptFileId(uploaded.fileId);
+    } catch (err: any) {
+      setIncFormError(err?.message || 'ไม่สามารถอ่านหรืออัปโหลดไฟล์รูปหลักฐานได้');
+    } finally {
+      setIsUploadingIncReceipt(false);
+      e.target.value = '';
+    }
+  };
+
   const resetExpenseForm = () => {
     setEditingExpenseId(null);
     setExpTitle('');
@@ -389,6 +667,7 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
     setExpDate(new Date().toLocaleDateString('th-TH'));
     setExpPayee('');
     setExpReceiptUrl('');
+    setExpReceiptFileId(undefined);
     setExpFormError(null);
   };
 
@@ -430,6 +709,7 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
           expenseDate: expDate.trim() || new Date().toLocaleDateString('th-TH'),
           payeeOrNote: expPayee.trim(),
           receiptUrl: sanitizedReceipt,
+          receiptFileId: sanitizedReceipt ? expReceiptFileId : undefined,
         });
       }
     } else {
@@ -441,6 +721,7 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
         expenseDate: expDate.trim() || new Date().toLocaleDateString('th-TH'),
         payeeOrNote: expPayee.trim(),
         receiptUrl: sanitizedReceipt,
+        receiptFileId: sanitizedReceipt ? expReceiptFileId : undefined,
       });
     }
 
@@ -455,6 +736,7 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
     setExpDate(exp.expenseDate);
     setExpPayee(exp.payeeOrNote);
     setExpReceiptUrl(exp.receiptUrl);
+    setExpReceiptFileId(exp.receiptFileId);
     setExpFormError(null);
   };
 
@@ -486,12 +768,18 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
     const file = e.target.files?.[0];
     if (!file) return;
     setExpFormError(null);
+    setIsUploadingExpReceipt(true);
     try {
-      const dataUrl = await compressImageFileToDataUrl(file);
-      setExpReceiptUrl(dataUrl);
+      const uploaded = await uploadImageWithDriveFallback(file, {
+        concertName,
+        labelPrefix: `Expense_${expTitle.trim().slice(0, 20) || 'Receipt'}`,
+      });
+      setExpReceiptUrl(uploaded.url);
+      setExpReceiptFileId(uploaded.fileId);
     } catch (err: any) {
-      setExpFormError(err?.message || 'ไม่สามารถอ่านไฟล์รูปใบเสร็จได้');
+      setExpFormError(err?.message || 'ไม่สามารถอ่านหรืออัปโหลดไฟล์รูปใบเสร็จได้');
     } finally {
+      setIsUploadingExpReceipt(false);
       e.target.value = '';
     }
   };
@@ -502,10 +790,10 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-900">
-            ระบบจัดการหลังบ้าน &amp; บัญชีรายจ่าย (Back-Office)
+            ระบบจัดการหลังบ้าน &amp; บัญชีรายรับ-รายจ่าย (Back-Office)
           </h1>
           <p className="text-sm text-slate-500 mt-0.5">
-            บันทึกค่าใช้จ่ายในการจัดงาน แก้ไขข้อมูลการจองโต๊ะรายโซน คำนวณกำไรสุทธิ และซิงก์ข้อมูลลง Google Drive อัตโนมัติ
+            บันทึกรายรับเพิ่มเติม บันทึกค่าใช้จ่ายในการจัดงาน แก้ไขข้อมูลการจองโต๊ะรายโซน คำนวณกำไรสุทธิ และซิงก์ข้อมูลลง Google Drive อัตโนมัติ
           </p>
         </div>
 
@@ -657,12 +945,12 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
 
       {/* Financial Balance KPI Cards */}
       <section className="grid grid-cols-1 md:grid-cols-3 gap-4">
-        {/* 1. รายรับที่ยืนยันชำระแล้ว */}
+        {/* 1. รายรับรวมที่ยืนยันชำระแล้ว (ค่าโต๊ะ + รายรับเพิ่มเติมหลังบ้าน) */}
         <div className="bg-white border-[2.5px] border-emerald-400 rounded-2xl p-5 flex items-start justify-between gap-4 shadow-xs">
           <div className="space-y-1.5">
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-xs font-bold text-slate-600">
-                รายรับค่าโต๊ะ (ยืนยันชำระแล้ว)
+                รายรับรวม (ยืนยันชำระแล้ว)
               </span>
               <span className="px-2 py-0.5 rounded-md text-[11px] font-bold bg-emerald-50 text-emerald-700 border-2 border-emerald-200 font-mono tabular-nums">
                 {formatPercent(financialStats.paidIncome, financialStats.totalIncome)} ของยอดรวมทั้งหมด
@@ -672,8 +960,14 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
               {formatBaht(financialStats.paidIncome)}
             </p>
             <p className="text-xs text-slate-500 font-mono tabular-nums">
-              ยอดโอนรวมทั้งหมด: {formatBaht(financialStats.totalIncome)} · รอชำระ{' '}
-              {formatBaht(financialStats.unpaidIncome)} ({formatPercent(financialStats.unpaidIncome, financialStats.totalIncome)})
+              ค่าโต๊ะ {formatBaht(financialStats.seatPaidIncome)}
+              {financialStats.walkInTotal > 0
+                ? ` + Walk-in ${formatBaht(financialStats.walkInTotal)} (${financialStats.walkInTicketCount} ใบ)`
+                : ''}
+              {' + '}รายรับอื่น {formatBaht(financialStats.otherIncomeTotal)} ({incomes.length})
+              {financialStats.unpaidIncome > 0
+                ? ` · รอชำระ ${formatBaht(financialStats.unpaidIncome)}`
+                : ''}
             </p>
           </div>
           <div className="p-3 rounded-xl bg-emerald-50 text-emerald-600 border-2 border-emerald-200 shrink-0">
@@ -741,13 +1035,17 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
           <div className="space-y-0.5 min-w-0">
             <p className="text-xs font-extrabold text-blue-950 flex items-center gap-1.5">
               <Landmark className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-              ยอดเงินโอน (Bank Transfer)
+              ยอดเงินโอนรวม (Bank Transfer)
             </p>
             <p className="text-xl sm:text-2xl font-extrabold font-mono tabular-nums text-blue-800">
               {formatBaht(financialStats.transferTotalIncome)}
             </p>
             <p className="text-xs text-blue-800/80 font-mono tabular-nums">
-              {financialStats.transferCount} โต๊ะ · ชำระแล้ว {formatBaht(financialStats.transferPaidIncome)} ({formatPercent(financialStats.transferTotalIncome, financialStats.totalIncome)})
+              {financialStats.transferCount} โต๊ะ
+              {financialStats.otherIncomeTransferCount > 0
+                ? ` + ${financialStats.otherIncomeTransferCount} รายรับอื่น`
+                : ''}
+              {' · '}ชำระแล้ว {formatBaht(financialStats.transferPaidIncome)} ({formatPercent(financialStats.transferTotalIncome, financialStats.totalIncome)})
             </p>
           </div>
           <div className="p-2.5 rounded-xl bg-white text-blue-600 border border-blue-200 shrink-0">
@@ -759,13 +1057,17 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
           <div className="space-y-0.5 min-w-0">
             <p className="text-xs font-extrabold text-emerald-950 flex items-center gap-1.5">
               <Banknote className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-              ยอดเงินสด (Cash)
+              ยอดเงินสดรวม (Cash)
             </p>
             <p className="text-xl sm:text-2xl font-extrabold font-mono tabular-nums text-emerald-800">
               {formatBaht(financialStats.cashTotalIncome)}
             </p>
             <p className="text-xs text-emerald-800/80 font-mono tabular-nums">
-              {financialStats.cashCount} โต๊ะ · ชำระแล้ว {formatBaht(financialStats.cashPaidIncome)} ({formatPercent(financialStats.cashTotalIncome, financialStats.totalIncome)})
+              {financialStats.cashCount} โต๊ะ
+              {financialStats.otherIncomeCashCount > 0
+                ? ` + ${financialStats.otherIncomeCashCount} รายรับอื่น`
+                : ''}
+              {' · '}ชำระแล้ว {formatBaht(financialStats.cashPaidIncome)} ({formatPercent(financialStats.cashTotalIncome, financialStats.totalIncome)})
             </p>
           </div>
           <div className="p-2.5 rounded-xl bg-white text-emerald-600 border border-emerald-200 shrink-0">
@@ -776,13 +1078,17 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
         <div className="bg-slate-900 text-white border-2 border-slate-700 rounded-2xl p-4 flex items-center justify-between gap-3">
           <div className="space-y-0.5 min-w-0">
             <p className="text-xs font-extrabold text-slate-200">
-              ยอดรวมค่าโต๊ะทั้งหมด (โอน + สด)
+              ยอดรายรับรวมทั้งหมด (โอน + สด)
             </p>
             <p className="text-xl sm:text-2xl font-extrabold font-mono tabular-nums text-white">
               {formatBaht(financialStats.totalIncome)}
             </p>
             <p className="text-xs text-slate-300 font-mono tabular-nums">
-              โอน {formatBaht(financialStats.transferTotalIncome)} + สด {formatBaht(financialStats.cashTotalIncome)}
+              ค่าโต๊ะ {formatBaht(financialStats.seatTotalIncome)}
+              {financialStats.walkInTotal > 0
+                ? ` + Walk-in ${formatBaht(financialStats.walkInTotal)}`
+                : ''}
+              {' + '}รายรับอื่น {formatBaht(financialStats.otherIncomeTotal)}
             </p>
           </div>
           <div className="p-2.5 rounded-xl bg-white/10 text-amber-300 border border-white/20 shrink-0">
@@ -793,6 +1099,18 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
 
       {/* Sub-Navigation Switcher */}
       <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-3">
+        <button
+          type="button"
+          onClick={() => setSubTab('incomes')}
+          className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold transition-colors cursor-pointer ${
+            subTab === 'incomes'
+              ? 'bg-emerald-700 text-white shadow-xs'
+              : 'bg-white text-slate-700 border border-slate-200 hover:bg-emerald-50 hover:text-emerald-800'
+          }`}
+        >
+          <TrendingUp className="w-4 h-4" />
+          ระบบบันทึกรายรับ ({incomes.length} รายการ)
+        </button>
         <button
           type="button"
           onClick={() => setSubTab('expenses')}
@@ -830,6 +1148,431 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
           สถานะการจองบัตรรายวัน ({records.filter((r) => isActiveBookedSeat(r)).length} โต๊ะ)
         </button>
       </div>
+
+      {/* SUB-TAB 0: ADDITIONAL INCOME TRACKER */}
+      {subTab === 'incomes' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          {/* Left Column: Add / Edit Income Form */}
+          <div className="lg:col-span-5 bg-white border-[2.5px] border-emerald-300 rounded-2xl p-6 space-y-5 shadow-xs">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div>
+                <h2 className="text-base font-bold text-slate-900">
+                  {editingIncomeId ? 'แก้ไขรายการรายรับ' : 'เพิ่มรายการรายรับใหม่'}
+                </h2>
+                <p className="text-xs text-slate-500">
+                  บันทึกรายรับเพิ่มเติม (เช่น สปอนเซอร์, ขายบัตรหน้างาน, อาหาร/เครื่องดื่ม) เพื่อคำนวณยอดคงเหลือสุทธิอัตโนมัติ
+                </p>
+              </div>
+              {editingIncomeId && (
+                <button
+                  type="button"
+                  onClick={resetIncomeForm}
+                  className="text-xs font-semibold text-slate-500 hover:text-slate-800 cursor-pointer shrink-0"
+                >
+                  ยกเลิกการแก้ไข
+                </button>
+              )}
+            </div>
+
+            <form onSubmit={handleIncomeSubmit} className="space-y-4">
+              <div className="space-y-1">
+                <label className="block text-xs font-bold text-slate-700">
+                  ชื่อรายการรายรับ *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={incTitle}
+                  onChange={(e) => setIncTitle(e.target.value)}
+                  placeholder="เช่น ค่าสปอนเซอร์หลัก, ขายบัตรหน้างาน Walk-in, ยอดขายเครื่องดื่ม..."
+                  className="w-full px-3.5 py-2.5 text-sm bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:border-emerald-700 focus:outline-none"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div className="space-y-1">
+                  <label className="block text-xs font-bold text-slate-700">
+                    หมวดหมู่รายรับ *
+                  </label>
+                  <select
+                    value={incCategory}
+                    onChange={(e) => setIncCategory(e.target.value as IncomeCategoryId)}
+                    className="w-full px-3 py-2.5 text-xs sm:text-sm font-medium bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:border-emerald-700 focus:outline-none"
+                  >
+                    {INCOME_CATEGORY_OPTIONS.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="block text-xs font-bold text-slate-700">
+                    ช่องทางรับเงิน *
+                  </label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setIncPaymentMethod('transfer')}
+                      className={`inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl text-xs font-bold border-2 transition-all cursor-pointer ${
+                        incPaymentMethod === 'transfer'
+                          ? 'bg-blue-600 text-white border-blue-700 shadow-2xs'
+                          : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-blue-50'
+                      }`}
+                    >
+                      <Landmark className="w-3.5 h-3.5" />
+                      เงินโอน
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setIncPaymentMethod('cash')}
+                      className={`inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl text-xs font-bold border-2 transition-all cursor-pointer ${
+                        incPaymentMethod === 'cash'
+                          ? 'bg-emerald-600 text-white border-emerald-700 shadow-2xs'
+                          : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-emerald-50'
+                      }`}
+                    >
+                      <Banknote className="w-3.5 h-3.5" />
+                      เงินสด
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <label className="block text-xs font-bold text-slate-700">
+                  จำนวนเงิน (บาท) * — พิมพ์ยอดเองได้เลย
+                </label>
+                <CustomAmountInput
+                  value={incAmountStr}
+                  onChange={setIncAmountStr}
+                  placeholder="เช่น 10, 20, 50, 100, 5000"
+                  compact
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div className="space-y-1">
+                  <label className="block text-xs font-bold text-slate-700">
+                    วันที่รับเงิน
+                  </label>
+                  <input
+                    type="text"
+                    value={incDate}
+                    onChange={(e) => setIncDate(e.target.value)}
+                    placeholder="เช่น 31/10/2569"
+                    className="w-full px-3.5 py-2 text-sm font-mono bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:border-emerald-700 focus:outline-none"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label className="block text-xs font-bold text-slate-700">
+                    ผู้จ่าย / แหล่งที่มา / หมายเหตุ
+                  </label>
+                  <input
+                    type="text"
+                    value={incPayer}
+                    onChange={(e) => setIncPayer(e.target.value)}
+                    placeholder="เช่น บริษัท ABC, จุดขายบัตรหน้างาน"
+                    className="w-full px-3.5 py-2 text-sm bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:border-emerald-700 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-xs font-bold text-slate-700">
+                  ลิงก์หลักฐาน / แนบรูปสลิปการรับเงิน
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={incReceiptUrl}
+                    onChange={(e) => setIncReceiptUrl(e.target.value)}
+                    placeholder="วาง URL สลิป หรือกดปุ่มแนบรูป..."
+                    className="flex-1 min-w-0 px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:border-emerald-700 focus:outline-none"
+                  />
+                  <label className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-xl cursor-pointer shrink-0">
+                    {isUploadingIncReceipt ? (
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin text-emerald-600" />
+                    ) : (
+                      <Upload className="w-3.5 h-3.5" />
+                    )}
+                    {isUploadingIncReceipt ? 'อัปโหลด...' : 'แนบรูป'}
+                    <input
+                      type="file"
+                      accept="image/*"
+                      disabled={isUploadingIncReceipt}
+                      onChange={handleIncomeReceiptUpload}
+                      className="hidden"
+                    />
+                  </label>
+                  {incReceiptUrl && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveSlipTarget({ type: 'draft-income' })}
+                      className="inline-flex items-center gap-1 px-3 py-2 text-xs font-bold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-xl cursor-pointer shrink-0"
+                    >
+                      <Eye className="w-3.5 h-3.5" />
+                      ดูรูป
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {incFormError && (
+                <div className="p-3 rounded-xl bg-red-50 border border-red-200 flex items-center gap-2 text-xs font-semibold text-red-700">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{incFormError}</span>
+                </div>
+              )}
+
+              <button
+                type="submit"
+                className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-bold text-white bg-emerald-700 hover:bg-emerald-800 rounded-xl transition-colors cursor-pointer"
+              >
+                {editingIncomeId ? (
+                  <>
+                    <Save className="w-4 h-4" />
+                    บันทึกการแก้ไขรายรับ
+                  </>
+                ) : (
+                  <>
+                    <Plus className="w-4 h-4" />
+                    บันทึกรายการรายรับ
+                  </>
+                )}
+              </button>
+            </form>
+
+            {/* Income Breakdown by Category */}
+            <div className="pt-4 border-t border-slate-100 space-y-2.5">
+              <p className="text-xs font-bold text-slate-500">
+                สรุปรายรับเพิ่มเติมแยกตามหมวดหมู่ (% ของรายรับเพิ่มเติมรวม)
+              </p>
+              <div className="space-y-2">
+                {financialStats.byIncomeCategory.map((cat) => (
+                  <div
+                    key={cat.id}
+                    className="flex items-center justify-between text-xs py-1.5 px-3 rounded-lg bg-slate-50"
+                  >
+                    <div className="flex items-center gap-2">
+                      <span
+                        className="w-2.5 h-2.5 rounded-full shrink-0"
+                        style={{ backgroundColor: cat.colorHex }}
+                      />
+                      <span className="font-medium text-slate-700">
+                        {cat.label} ({cat.count})
+                      </span>
+                    </div>
+                    <span className="font-mono font-bold text-emerald-700 tabular-nums">
+                      {formatBaht(cat.amount)}{' '}
+                      <span className="text-slate-500 font-semibold">
+                        ({formatPercent(cat.amount, financialStats.otherIncomeTotal)})
+                      </span>
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* Right Column: Additional Income List */}
+          <div className="lg:col-span-7 bg-white border-[2.5px] border-emerald-300 rounded-2xl p-6 space-y-5 shadow-xs">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-bold text-slate-900">
+                  รายการรายรับเพิ่มเติมทั้งหมด ({filteredIncomes.length} รายการ)
+                </h2>
+                <p className="text-xs text-slate-500">
+                  รวมรายรับเพิ่มเติม {formatBaht(financialStats.otherIncomeTotal)} · เงินโอน {formatBaht(financialStats.otherIncomeTransfer)} · เงินสด {formatBaht(financialStats.otherIncomeCash)}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={incomeSearch}
+                    onChange={(e) => setIncomeSearch(e.target.value)}
+                    placeholder="ค้นหารายการรายรับ..."
+                    className="pl-8 pr-3 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg focus:bg-white focus:outline-none"
+                  />
+                </div>
+                <select
+                  value={incomeFilterCat}
+                  onChange={(e) => setIncomeFilterCat(e.target.value)}
+                  className="px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg focus:bg-white focus:outline-none"
+                >
+                  <option value="all">ทุกหมวดหมู่</option>
+                  {INCOME_CATEGORY_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+                <div className="flex items-center gap-1 p-0.5 bg-slate-100 rounded-lg border border-slate-200">
+                  <button
+                    type="button"
+                    onClick={() => setIncomeFilterMethod('all')}
+                    className={`px-2 py-1 rounded-md text-[11px] font-bold cursor-pointer ${
+                      incomeFilterMethod === 'all'
+                        ? 'bg-white text-slate-900 shadow-2xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    ทั้งหมด
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setIncomeFilterMethod('transfer')}
+                    className={`px-2 py-1 rounded-md text-[11px] font-bold cursor-pointer ${
+                      incomeFilterMethod === 'transfer'
+                        ? 'bg-blue-600 text-white'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    เงินโอน
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setIncomeFilterMethod('cash')}
+                    className={`px-2 py-1 rounded-md text-[11px] font-bold cursor-pointer ${
+                      incomeFilterMethod === 'cash'
+                        ? 'bg-emerald-600 text-white'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    เงินสด
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {filteredIncomes.length === 0 ? (
+              <div className="py-14 text-center space-y-2 bg-emerald-50/40 rounded-xl border border-emerald-200/70">
+                <TrendingUp className="w-8 h-8 text-emerald-500 mx-auto" />
+                <p className="text-sm font-bold text-slate-700">
+                  ยังไม่มีรายการรายรับเพิ่มเติมในระบบ
+                </p>
+                <p className="text-xs text-slate-500 max-w-sm mx-auto">
+                  กรอกฟอร์มทางด้านซ้ายเพื่อเพิ่มรายรับจากสปอนเซอร์ บัตรหน้างาน อาหาร/เครื่องดื่ม หรือรายรับอื่นๆ ของงาน
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-3 max-h-[600px] overflow-y-auto pr-1">
+                {filteredIncomes.map((inc) => {
+                  const catOpt = INCOME_CATEGORY_OPTIONS.find((c) => c.id === inc.category);
+                  const method = parsePaymentMethod(inc.paymentMethod);
+                  return (
+                    <div
+                      key={inc.id}
+                      className="p-4 rounded-xl border border-slate-200 hover:border-emerald-300 bg-white flex flex-wrap items-center justify-between gap-4 transition-colors"
+                    >
+                      <div className="space-y-1 min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span
+                            className="px-2.5 py-0.5 rounded-md text-[11px] font-bold text-white shrink-0"
+                            style={{ backgroundColor: catOpt?.colorHex || '#059669' }}
+                          >
+                            {inc.categoryLabel}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onUpdateIncome({
+                                ...inc,
+                                paymentMethod: method === 'cash' ? 'transfer' : 'cash',
+                              })
+                            }
+                            title="คลิกเพื่อสลับช่องทางรับเงิน (เงินโอน / เงินสด)"
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold text-white cursor-pointer transition-opacity hover:opacity-90 ${
+                              method === 'cash' ? 'bg-emerald-600' : 'bg-blue-600'
+                            }`}
+                          >
+                            {method === 'cash' ? (
+                              <>
+                                <Banknote className="w-3 h-3" />
+                                เงินสด
+                              </>
+                            ) : (
+                              <>
+                                <Landmark className="w-3 h-3" />
+                                เงินโอน
+                              </>
+                            )}
+                          </button>
+                          <span className="text-xs font-mono text-slate-400">
+                            วันที่: {inc.incomeDate || '-'}
+                          </span>
+                        </div>
+                        <p className="text-sm font-bold text-slate-900">{inc.title}</p>
+                        {inc.payerOrNote && (
+                          <p className="text-xs text-slate-500">
+                            ผู้จ่าย/หมายเหตุ: {inc.payerOrNote}
+                          </p>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-3 shrink-0">
+                        <div className="text-right">
+                          <p className="text-base font-extrabold font-mono tabular-nums text-emerald-700">
+                            +{formatBaht(inc.amount)}
+                          </p>
+                          {inc.receiptUrl && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setActiveSlipTarget({ type: 'income', incomeId: inc.id })
+                              }
+                              className="inline-flex items-center gap-1 text-[11px] font-bold text-blue-600 hover:text-blue-800 bg-blue-50 hover:bg-blue-100 px-2 py-0.5 rounded-md mt-1 cursor-pointer"
+                            >
+                              <Eye className="w-3 h-3" />
+                              ดูรูปหลักฐาน
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => handleStartEditIncome(inc)}
+                            title="แก้ไขรายการนี้"
+                            className="p-2 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-lg cursor-pointer"
+                          >
+                            <Pencil className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteIncomeClick(inc.id)}
+                            title={
+                              confirmDeleteIncomeId === inc.id
+                                ? 'คลิกอีกครั้งเพื่อยืนยันการลบ'
+                                : 'ลบรายการนี้'
+                            }
+                            className={`rounded-lg cursor-pointer transition-colors ${
+                              confirmDeleteIncomeId === inc.id
+                                ? 'px-2.5 py-1.5 text-xs font-bold text-white bg-red-600 hover:bg-red-700'
+                                : 'p-2 text-slate-400 hover:text-red-600 hover:bg-red-50'
+                            }`}
+                          >
+                            {confirmDeleteIncomeId === inc.id ? (
+                              'ยืนยันลบ?'
+                            ) : (
+                              <Trash2 className="w-4 h-4" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* SUB-TAB 1: EXPENSE TRACKER */}
       {subTab === 'expenses' && (
@@ -943,11 +1686,16 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
                     className="flex-1 min-w-0 px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:border-slate-900 focus:outline-none"
                   />
                   <label className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-xl cursor-pointer shrink-0">
-                    <Upload className="w-3.5 h-3.5" />
-                    แนบรูป
+                    {isUploadingExpReceipt ? (
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin text-rose-600" />
+                    ) : (
+                      <Upload className="w-3.5 h-3.5" />
+                    )}
+                    {isUploadingExpReceipt ? 'อัปโหลด...' : 'แนบรูป'}
                     <input
                       type="file"
                       accept="image/*"
+                      disabled={isUploadingExpReceipt}
                       onChange={handleExpenseReceiptUpload}
                       className="hidden"
                     />
@@ -1715,6 +2463,7 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
         <DailyBookingStatusSection
           records={records}
           categories={categories}
+          walkInSales={walkInSales}
           onSelectSeat={(seat) => setActiveEditSeatId(seat.id)}
           onUpdateRecord={onUpdateRecord}
           onRequestAddTable={(prefillDate) => {

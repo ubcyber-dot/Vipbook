@@ -94,6 +94,17 @@ export const Navbar: React.FC<NavbarProps> = ({
           </button>
           <button
             type="button"
+            onClick={() => onSelectTab('walkin')}
+            className={`py-1 border-b-[3px] transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              activeTab === 'walkin'
+                ? 'border-amber-600 text-amber-700 font-bold'
+                : 'border-transparent hover:text-slate-900 hover:border-slate-300'
+            }`}
+          >
+            ขายบัตร Walk-in
+          </button>
+          <button
+            type="button"
             onClick={() => onSelectTab('backoffice')}
             className={`py-1 border-b-[3px] transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               activeTab === 'backoffice'

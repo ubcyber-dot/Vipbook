@@ -22,8 +22,10 @@ import {
   CategorySheetResult,
   CategorySummaryStats,
   ExpenseRecord,
+  IncomeRecord,
   OverallDashboardStats,
   SeatRecord,
+  WalkInSaleRecord,
 } from '../types/booking';
 import { parsePaymentMethod } from '../utils/excelTemplate';
 import { formatBaht } from './BookingCard';
@@ -37,10 +39,13 @@ interface DashboardViewProps {
   categories: CategoryConfig[];
   categoryResults: CategorySheetResult[];
   expenses: ExpenseRecord[];
+  incomes?: IncomeRecord[];
+  walkInSales?: WalkInSaleRecord[];
   isLoading: boolean;
   onRefresh: () => void;
   onOpenSettings: () => void;
   onOpenBackOffice: () => void;
+  onOpenWalkIn?: () => void;
   onExportExcel: () => void;
   onInspectCategoryInSeatMap: (categoryId: string) => void;
   onUpdateRecord?: (updated: SeatRecord) => void;
@@ -67,10 +72,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   categories,
   categoryResults,
   expenses,
+  incomes = [],
+  walkInSales = [],
   isLoading,
   onRefresh,
   onOpenSettings,
   onOpenBackOffice,
+  onOpenWalkIn,
   onExportExcel,
   onInspectCategoryInSeatMap,
   onUpdateRecord,
@@ -211,16 +219,87 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   }, [records, categories, categoryResults]);
 
   const financialSummary = useMemo(() => {
-    const paidRevenue = records
+    const seatPaidRevenue = records
       .filter((r) => r.isPaid)
       .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
     const unpaidRevenue = records
       .filter((r) => !r.isPaid)
       .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
+
+    const walkInCash = walkInSales
+      .filter((w) => parsePaymentMethod(w.paymentMethod) === 'cash')
+      .reduce((sum, w) => sum + (w.totalAmount || 0), 0);
+    const walkInTransfer = walkInSales
+      .filter((w) => parsePaymentMethod(w.paymentMethod) === 'transfer')
+      .reduce((sum, w) => sum + (w.totalAmount || 0), 0);
+    const walkInTotal = walkInCash + walkInTransfer;
+    const walkInTicketCount = walkInSales.reduce((sum, w) => sum + (w.quantity || 0), 0);
+    const walkInCashTickets = walkInSales
+      .filter((w) => parsePaymentMethod(w.paymentMethod) === 'cash')
+      .reduce((sum, w) => sum + (w.quantity || 0), 0);
+    const walkInTransferTickets = walkInSales
+      .filter((w) => parsePaymentMethod(w.paymentMethod) === 'transfer')
+      .reduce((sum, w) => sum + (w.quantity || 0), 0);
+
+    const otherIncomeCash = incomes
+      .filter((i) => parsePaymentMethod(i.paymentMethod) === 'cash')
+      .reduce((sum, i) => sum + (i.amount || 0), 0);
+    const otherIncomeTransfer = incomes
+      .filter((i) => parsePaymentMethod(i.paymentMethod) === 'transfer')
+      .reduce((sum, i) => sum + (i.amount || 0), 0);
+    const otherIncomeTotal = otherIncomeCash + otherIncomeTransfer;
+    const otherIncomeCashCount = incomes.filter(
+      (i) => parsePaymentMethod(i.paymentMethod) === 'cash'
+    ).length;
+    const otherIncomeTransferCount = incomes.filter(
+      (i) => parsePaymentMethod(i.paymentMethod) === 'transfer'
+    ).length;
+
+    const paidRevenue = seatPaidRevenue + walkInTotal + otherIncomeTotal;
+    const grandTotalRevenue = stats.totalTransferAmount + walkInTotal + otherIncomeTotal;
+    const combinedTransferAmount =
+      stats.transferMethodAmount + walkInTransfer + otherIncomeTransfer;
+    const combinedPaidTransferAmount =
+      stats.paidTransferAmount + walkInTransfer + otherIncomeTransfer;
+    const combinedCashAmount = stats.cashAmount + walkInCash + otherIncomeCash;
+    const combinedPaidCashAmount = stats.paidCashAmount + walkInCash + otherIncomeCash;
+
     const totalExpenses = expenses.reduce((sum, e) => sum + (e.amount || 0), 0);
     const netProfit = paidRevenue - totalExpenses;
-    return { paidRevenue, unpaidRevenue, totalExpenses, netProfit };
-  }, [records, expenses]);
+    return {
+      seatPaidRevenue,
+      walkInTotal,
+      walkInCash,
+      walkInTransfer,
+      walkInTicketCount,
+      walkInCashTickets,
+      walkInTransferTickets,
+      otherIncomeTotal,
+      otherIncomeCash,
+      otherIncomeTransfer,
+      otherIncomeCashCount,
+      otherIncomeTransferCount,
+      paidRevenue,
+      unpaidRevenue,
+      grandTotalRevenue,
+      combinedTransferAmount,
+      combinedPaidTransferAmount,
+      combinedCashAmount,
+      combinedPaidCashAmount,
+      totalExpenses,
+      netProfit,
+    };
+  }, [
+    records,
+    walkInSales,
+    incomes,
+    expenses,
+    stats.totalTransferAmount,
+    stats.transferMethodAmount,
+    stats.paidTransferAmount,
+    stats.cashAmount,
+    stats.paidCashAmount,
+  ]);
 
   const vipColor =
     categories.find((c) => c.id === 'vip' || c.name.toLowerCase() === 'vip')?.colorHex || '#D97706';
@@ -244,15 +323,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   const paidRevenuePercentStr = formatPercent(
     financialSummary.paidRevenue,
-    stats.totalTransferAmount
+    financialSummary.grandTotalRevenue
   );
   const unpaidRevenuePercentStr = formatPercent(
     financialSummary.unpaidRevenue,
-    stats.totalTransferAmount
+    financialSummary.grandTotalRevenue
   );
   const expenseOfTotalRevenuePercentStr = formatPercent(
     financialSummary.totalExpenses,
-    stats.totalTransferAmount
+    financialSummary.grandTotalRevenue
   );
   const expenseOfPaidRevenuePercentStr = formatPercent(
     financialSummary.totalExpenses,
@@ -264,7 +343,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   );
   const netProfitOfTotalPercentStr = formatPercent(
     Math.abs(financialSummary.netProfit),
-    stats.totalTransferAmount
+    financialSummary.grandTotalRevenue
   );
 
   return (
@@ -311,7 +390,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 border-2 border-rose-800 rounded-xl shadow-xs transition-all whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Receipt className="w-4 h-4" />
-            จัดการรายจ่ายหลังบ้าน ({expenses.length})
+            รายรับ-รายจ่ายหลังบ้าน ({incomes.length + expenses.length})
           </button>
           <button
             type="button"
@@ -347,7 +426,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2">
               <p className="text-xs font-bold text-slate-700">
-                รายรับค่าโต๊ะที่ยืนยันชำระแล้ว
+                รายรับรวมที่ยืนยันชำระแล้ว
               </p>
               <span className="px-2 py-0.5 rounded-md text-[11px] font-bold bg-emerald-50 text-emerald-800 border-2 border-emerald-300 font-mono tabular-nums">
                 {paidRevenuePercentStr} ของยอดรวมทั้งหมด
@@ -357,7 +436,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               {formatBaht(financialSummary.paidRevenue)}
             </p>
             <p className="text-xs text-slate-600 font-mono tabular-nums">
-              รอชำระ: {formatBaht(financialSummary.unpaidRevenue)} ({unpaidRevenuePercentStr} ของยอดรวม)
+              ค่าโต๊ะ {formatBaht(financialSummary.seatPaidRevenue)}
+              {financialSummary.walkInTotal > 0
+                ? ` + Walk-in ${formatBaht(financialSummary.walkInTotal)} (${financialSummary.walkInTicketCount} ใบ)`
+                : ''}
+              {financialSummary.otherIncomeTotal > 0
+                ? ` + รายรับอื่น ${formatBaht(financialSummary.otherIncomeTotal)} (${incomes.length})`
+                : ''}
+              {' · '}รอชำระ {formatBaht(financialSummary.unpaidRevenue)} ({unpaidRevenuePercentStr})
             </p>
           </div>
           <span className="p-3 rounded-xl shrink-0 border-2 bg-emerald-50 text-emerald-600 border-emerald-200">
@@ -387,7 +473,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 onClick={onOpenBackOffice}
                 className="font-bold text-rose-600 hover:underline cursor-pointer"
               >
-                + จัดการรายจ่าย
+                + จัดการรายรับ-รายจ่าย
               </button>
             </div>
           </div>
@@ -417,7 +503,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               {formatBaht(Math.abs(financialSummary.netProfit))}
             </p>
             <p className="text-xs text-white/80 font-mono tabular-nums">
-              คิดเป็น {netProfitOfPaidPercentStr} ของรายรับชำระแล้ว · ยอดโอนรวม {formatBaht(stats.totalTransferAmount)}
+              คิดเป็น {netProfitOfPaidPercentStr} ของรายรับชำระแล้ว · ยอดรวม {formatBaht(financialSummary.grandTotalRevenue)}
             </p>
           </div>
           <span className="p-3 rounded-xl shrink-0 border-2 bg-white/15 text-white border-white/30">
@@ -435,14 +521,21 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 ยอดเงินโอน (Total Bank Transfer)
               </p>
               <span className="px-2 py-0.5 rounded-md text-[11px] font-bold bg-white text-blue-800 border border-blue-300 font-mono tabular-nums">
-                {formatPercent(stats.transferMethodAmount, stats.totalTransferAmount)}
+                {formatPercent(financialSummary.combinedTransferAmount, financialSummary.grandTotalRevenue)}
               </span>
             </div>
             <p className="text-2xl font-extrabold font-mono tabular-nums text-blue-800">
-              {formatBaht(stats.transferMethodAmount)}
+              {formatBaht(financialSummary.combinedTransferAmount)}
             </p>
             <p className="text-xs text-blue-800/85 font-mono tabular-nums">
-              {stats.transferSeats.toLocaleString('th-TH')} โต๊ะ · ยืนยันชำระแล้ว {formatBaht(stats.paidTransferAmount)}
+              {stats.transferSeats.toLocaleString('th-TH')} โต๊ะ
+              {financialSummary.walkInTransferTickets > 0
+                ? ` + Walk-in ${financialSummary.walkInTransferTickets} ใบ`
+                : ''}
+              {financialSummary.otherIncomeTransferCount > 0
+                ? ` + ${financialSummary.otherIncomeTransferCount} รายรับอื่น`
+                : ''}
+              {' · '}ยืนยันชำระแล้ว {formatBaht(financialSummary.combinedPaidTransferAmount)}
             </p>
           </div>
           <span className="p-3 rounded-xl shrink-0 border-2 bg-white text-blue-600 border-blue-200">
@@ -457,14 +550,21 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 ยอดเงินสด (Total Cash)
               </p>
               <span className="px-2 py-0.5 rounded-md text-[11px] font-bold bg-white text-emerald-800 border border-emerald-300 font-mono tabular-nums">
-                {formatPercent(stats.cashAmount, stats.totalTransferAmount)}
+                {formatPercent(financialSummary.combinedCashAmount, financialSummary.grandTotalRevenue)}
               </span>
             </div>
             <p className="text-2xl font-extrabold font-mono tabular-nums text-emerald-800">
-              {formatBaht(stats.cashAmount)}
+              {formatBaht(financialSummary.combinedCashAmount)}
             </p>
             <p className="text-xs text-emerald-800/85 font-mono tabular-nums">
-              {stats.cashSeats.toLocaleString('th-TH')} โต๊ะ · ยืนยันชำระแล้ว {formatBaht(stats.paidCashAmount)}
+              {stats.cashSeats.toLocaleString('th-TH')} โต๊ะ
+              {financialSummary.walkInCashTickets > 0
+                ? ` + Walk-in ${financialSummary.walkInCashTickets} ใบ`
+                : ''}
+              {financialSummary.otherIncomeCashCount > 0
+                ? ` + ${financialSummary.otherIncomeCashCount} รายรับอื่น`
+                : ''}
+              {' · '}ยืนยันชำระแล้ว {formatBaht(financialSummary.combinedPaidCashAmount)}
             </p>
           </div>
           <span className="p-3 rounded-xl shrink-0 border-2 bg-white text-emerald-600 border-emerald-200">
@@ -476,21 +576,101 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           <div className="space-y-1 min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <p className="text-xs font-extrabold text-slate-200">
-                ยอดรวมทั้งหมด (Grand Total)
+                ยอดรายรับรวมทั้งหมด (Grand Total)
               </p>
               <span className="px-2 py-0.5 rounded-md text-[11px] font-bold bg-white/15 text-amber-300 border border-white/20 font-mono tabular-nums">
                 100% ทุกช่องทาง
               </span>
             </div>
             <p className="text-2xl font-extrabold font-mono tabular-nums text-white">
-              {formatBaht(stats.totalTransferAmount)}
+              {formatBaht(financialSummary.grandTotalRevenue)}
             </p>
             <p className="text-xs text-slate-300 font-mono tabular-nums">
-              โอน {formatBaht(stats.transferMethodAmount)} + สด {formatBaht(stats.cashAmount)}
+              โอน {formatBaht(financialSummary.combinedTransferAmount)} + สด {formatBaht(financialSummary.combinedCashAmount)}
             </p>
           </div>
           <span className="p-3 rounded-xl shrink-0 border-2 bg-white/10 text-amber-300 border-white/20">
             <Banknote className="w-6 h-6" />
+          </span>
+        </div>
+      </section>
+
+      {/* Revenue Source Separation Strip: Table Revenue vs Walk-in Ticket Revenue vs Other Back-Office Incomes */}
+      <section className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div className="rounded-2xl p-4 bg-white border-2 border-indigo-200 flex items-center justify-between gap-3 shadow-xs">
+          <div className="space-y-0.5 min-w-0">
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-extrabold text-indigo-950">
+                รายรับค่าโต๊ะ (Table Revenue)
+              </span>
+              <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200 font-mono tabular-nums">
+                {formatPercent(stats.totalTransferAmount, financialSummary.grandTotalRevenue)}
+              </span>
+            </div>
+            <p className="text-xl font-extrabold font-mono tabular-nums text-indigo-800">
+              {formatBaht(stats.totalTransferAmount)}
+            </p>
+            <p className="text-[11px] font-mono text-slate-600 tabular-nums">
+              โอน {formatBaht(stats.transferMethodAmount)} · สด {formatBaht(stats.cashAmount)} ({stats.bookedSeats} โต๊ะ)
+            </p>
+          </div>
+          <span className="p-2.5 rounded-xl bg-indigo-50 text-indigo-600 border border-indigo-200 shrink-0">
+            <Users className="w-5 h-5" />
+          </span>
+        </div>
+
+        <div className="rounded-2xl p-4 bg-teal-50/70 border-2 border-teal-300 flex items-center justify-between gap-3 shadow-xs">
+          <div className="space-y-0.5 min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-extrabold text-teal-950">
+                รายรับบัตร Walk-in ({financialSummary.walkInTicketCount} ใบ)
+              </span>
+              <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-white text-teal-800 border border-teal-200 font-mono tabular-nums">
+                {formatPercent(financialSummary.walkInTotal, financialSummary.grandTotalRevenue)}
+              </span>
+            </div>
+            <p className="text-xl font-extrabold font-mono tabular-nums text-teal-800">
+              {formatBaht(financialSummary.walkInTotal)}
+            </p>
+            <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-teal-800 tabular-nums">
+              <span>
+                สด {formatBaht(financialSummary.walkInCash)} · โอน {formatBaht(financialSummary.walkInTransfer)}
+              </span>
+              {onOpenWalkIn && (
+                <button
+                  type="button"
+                  onClick={onOpenWalkIn}
+                  className="font-sans font-bold text-teal-700 hover:underline cursor-pointer"
+                >
+                  + ขายบัตร Walk-in
+                </button>
+              )}
+            </div>
+          </div>
+          <span className="p-2.5 rounded-xl bg-white text-teal-600 border border-teal-200 shrink-0">
+            <Ticket className="w-5 h-5" />
+          </span>
+        </div>
+
+        <div className="rounded-2xl p-4 bg-white border-2 border-slate-200 flex items-center justify-between gap-3 shadow-xs">
+          <div className="space-y-0.5 min-w-0">
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-extrabold text-slate-800">
+                รายรับเพิ่มเติมหลังบ้าน ({incomes.length} รายการ)
+              </span>
+              <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-100 text-slate-700 border border-slate-200 font-mono tabular-nums">
+                {formatPercent(financialSummary.otherIncomeTotal, financialSummary.grandTotalRevenue)}
+              </span>
+            </div>
+            <p className="text-xl font-extrabold font-mono tabular-nums text-slate-900">
+              {formatBaht(financialSummary.otherIncomeTotal)}
+            </p>
+            <p className="text-[11px] font-mono text-slate-500 tabular-nums">
+              โอน {formatBaht(financialSummary.otherIncomeTransfer)} · สด {formatBaht(financialSummary.otherIncomeCash)}
+            </p>
+          </div>
+          <span className="p-2.5 rounded-xl bg-slate-100 text-slate-600 border border-slate-200 shrink-0">
+            <Receipt className="w-5 h-5" />
           </span>
         </div>
       </section>
@@ -718,6 +898,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       <DailyBookingStatusSection
         records={records}
         categories={categories}
+        walkInSales={walkInSales}
         onSelectSeat={(seat) => setActiveSeatId(seat.id)}
         onUpdateRecord={onUpdateRecord}
         onRequestAddTable={

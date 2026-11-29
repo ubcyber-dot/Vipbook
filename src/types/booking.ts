@@ -44,7 +44,9 @@ export interface SeatRecord {
   transferDate: string;
   paymentMethod?: PaymentMethod;
   slipUrl: string;
+  slipFileId?: string;
   slipUrl2?: string;
+  slipFileId2?: string;
   rawPaidStatus: string;
   isPaid: boolean;
   isBooked: boolean;
@@ -157,6 +159,46 @@ export interface ExpenseRecord {
   expenseDate: string;
   payeeOrNote: string;
   receiptUrl: string;
+  receiptFileId?: string;
+  createdAt: string;
+}
+
+export type IncomeCategoryId =
+  | 'sponsor'
+  | 'ticket_walkin'
+  | 'food_drink'
+  | 'merchandise'
+  | 'donation'
+  | 'other_income';
+
+export interface IncomeRecord {
+  id: string;
+  concertId?: string;
+  title: string;
+  category: IncomeCategoryId;
+  categoryLabel: string;
+  amount: number;
+  paymentMethod: PaymentMethod;
+  incomeDate: string;
+  payerOrNote: string;
+  receiptUrl: string;
+  receiptFileId?: string;
+  createdAt: string;
+}
+
+export interface WalkInSaleRecord {
+  id: string;
+  concertId?: string;
+  quantity: number;
+  unitPrice: number;
+  totalAmount: number;
+  pricingMode: 'unit' | 'total';
+  paymentMethod: PaymentMethod;
+  saleDate: string;
+  saleTime?: string;
+  slipUrl: string;
+  slipFileId?: string;
+  customerNote: string;
   createdAt: string;
 }
 
@@ -169,6 +211,8 @@ export interface ConcertEvent {
   categories: CategoryConfig[];
   categoryResults: CategorySheetResult[];
   expenses: ExpenseRecord[];
+  incomes: IncomeRecord[];
+  walkInSales: WalkInSaleRecord[];
   spreadsheetId: string;
   spreadsheetTitle: string;
   spreadsheetUrl?: string;
@@ -177,4 +221,4 @@ export interface ConcertEvent {
   createdAt: string;
 }
 
-export type ActiveTab = 'lookup' | 'dashboard' | 'seatmap' | 'backoffice';
+export type ActiveTab = 'lookup' | 'dashboard' | 'seatmap' | 'walkin' | 'backoffice';

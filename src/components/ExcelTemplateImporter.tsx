@@ -9,13 +9,15 @@ import {
   Layers,
   Play,
 } from 'lucide-react';
-import { CategoryConfig, ExpenseRecord } from '../types/booking';
+import { CategoryConfig, ExpenseRecord, IncomeRecord, WalkInSaleRecord } from '../types/booking';
 import { TemplateSheetPayload } from '../services/sheetsApi';
 import {
   downloadExcelTemplate,
   ParsedExcelWorkbook,
   parseExcelWorkbookFile,
   parseExpensesFromWorkbook,
+  parseIncomesFromWorkbook,
+  parseWalkInSalesFromWorkbook,
   STANDARD_TEMPLATE_HEADERS,
 } from '../utils/excelTemplate';
 
@@ -26,7 +28,9 @@ interface ExcelTemplateImporterProps {
     sheets: TemplateSheetPayload[],
     title: string,
     availableSheets: string[],
-    importedExpenses?: ExpenseRecord[]
+    importedExpenses?: ExpenseRecord[],
+    importedIncomes?: IncomeRecord[],
+    importedWalkInSales?: WalkInSaleRecord[]
   ) => Promise<void>;
   onLoadDefaultTemplate: () => void;
   isSubmitting?: boolean;
@@ -50,10 +54,15 @@ const HEADER_COLUMNS = [
 function isReservedNonZoneSheet(sheetName: string): boolean {
   const n = sheetName.trim().toLowerCase();
   return (
+    n.includes('รายรับ') ||
+    n.includes('income') ||
     n.includes('รายจ่าย') ||
     n.includes('ค่าใช้จ่าย') ||
     n.includes('สรุปงบ') ||
-    n.includes('expense')
+    n.includes('expense') ||
+    n.includes('walk-in') ||
+    n.includes('walkin') ||
+    n.includes('ขายบัตร')
   );
 }
 
@@ -191,6 +200,12 @@ export const ExcelTemplateImporter: React.FC<ExcelTemplateImporterProps> = ({
     const importedExpenses = targetWorkbook
       ? parseExpensesFromWorkbook(targetWorkbook)
       : undefined;
+    const importedIncomes = targetWorkbook
+      ? parseIncomesFromWorkbook(targetWorkbook)
+      : undefined;
+    const importedWalkInSales = targetWorkbook
+      ? parseWalkInSalesFromWorkbook(targetWorkbook)
+      : undefined;
 
     try {
       await onImportSheets(
@@ -198,7 +213,9 @@ export const ExcelTemplateImporter: React.FC<ExcelTemplateImporterProps> = ({
         payloads,
         title,
         availableSheets,
-        importedExpenses
+        importedExpenses,
+        importedIncomes,
+        importedWalkInSales
       );
     } catch (err: any) {
       setParseError(err?.message || 'เกิดข้อผิดพลาดในการนำเข้าข้อมูลจากไฟล์ Excel');

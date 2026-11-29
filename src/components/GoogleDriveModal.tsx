@@ -19,30 +19,39 @@ import {
   ShieldCheck,
   AlertTriangle,
   CopyPlus,
+  Lock,
+  Image as ImageIcon,
 } from 'lucide-react';
 import {
   CategoryConfig,
   CategorySheetResult,
   ConcertEvent,
   ExpenseRecord,
+  IncomeRecord,
+  WalkInSaleRecord,
 } from '../types/booking';
 import { CloudSystemState } from '../services/sheetsApi';
 import {
   CANONICAL_EXCEL_EXPORT_FILENAME,
   CANONICAL_JSON_BACKUP_FILENAME,
+  DEFAULT_DRIVE_IMAGES_FOLDER_NAME,
   DRIVE_FILE_SCOPE,
   DriveConnectionState,
+  DriveImageFolderInfo,
   DriveUploadedFile,
   connectGoogleDrive,
   disconnectGoogleDrive,
   downloadBinaryFileFromGoogleDrive,
   downloadJsonFileFromGoogleDrive,
+  ensureDriveImageFolder,
   findExistingDriveFileByName,
   getActiveDriveFiles,
   getDefaultAppletClientId,
   getDriveConnectionState,
   getStoredDriveClientId,
   listAppCreatedDriveFiles,
+  listDriveFolderImages,
+  offloadBase64ImagesInConcertsToDrive,
   saveDriveClientId,
   uploadFileToGoogleDrive,
 } from '../services/googleDriveGis';
@@ -51,6 +60,7 @@ import {
   generateCurrentDataExcelBytes,
   validateAndHydrateCloudState,
 } from '../utils/excelTemplate';
+import { encryptJsonPayload } from '../utils/cryptoStorage';
 
 export type DriveExportFormat = 'json' | 'xlsx';
 
@@ -60,6 +70,8 @@ interface GoogleDriveModalProps {
   categories: CategoryConfig[];
   categoryResults: CategorySheetResult[];
   expenses: ExpenseRecord[];
+  incomes?: IncomeRecord[];
+  walkInSales?: WalkInSaleRecord[];
   spreadsheetTitle: string;
   availableSheets: string[];
   concerts?: ConcertEvent[];
@@ -69,6 +81,7 @@ interface GoogleDriveModalProps {
   lastUploadedFile: DriveUploadedFile | null;
   onUploadSuccess: (file: DriveUploadedFile) => void;
   onRestoreCloudState: (state: CloudSystemState, sourceFile: DriveUploadedFile) => void;
+  onConcertsImagesOffloaded?: (updatedConcerts: ConcertEvent[]) => void;
 }
 
 function getCanonicalFilename(format: DriveExportFormat): string {
@@ -119,6 +132,8 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({
   categories,
   categoryResults,
   expenses,
+  incomes = [],
+  walkInSales = [],
   spreadsheetTitle,
   availableSheets,
   concerts,
@@ -128,6 +143,7 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({
   lastUploadedFile,
   onUploadSuccess,
   onRestoreCloudState,
+  onConcertsImagesOffloaded,
 }) => {
   // Google Drive Settings (Client ID saved in localStorage)
   const [clientIdInput, setClientIdInput] = useState<string>(() => getStoredDriveClientId());
@@ -144,10 +160,13 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [latestUpload, setLatestUpload] = useState<DriveUploadedFile | null>(lastUploadedFile);
 
-  // Real App-Created Drive Files List
+  // Real App-Created Drive Files List & Dedicated Image Folder State
   const [driveFiles, setDriveFiles] = useState<DriveUploadedFile[]>([]);
   const [isLoadingFiles, setIsLoadingFiles] = useState<boolean>(false);
   const [restoringFileId, setRestoringFileId] = useState<string | null>(null);
+  const [driveImageFolder, setDriveImageFolder] = useState<DriveImageFolderInfo | null>(null);
+  const [driveImageCount, setDriveImageCount] = useState<number | null>(null);
+  const [isCheckingImageFolder, setIsCheckingImageFolder] = useState<boolean>(false);
 
   // Explicit Confirmation State before Overwriting an Existing Drive File or Restoring Workspace
   const [pendingOverwrite, setPendingOverwrite] = useState<{
@@ -179,6 +198,26 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({
     }
   }, []);
 
+  const handleCheckImageFolder = useCallback(async () => {
+    if (!getDriveConnectionState().connected) return;
+    setIsCheckingImageFolder(true);
+    try {
+      const { folder, images } = await listDriveFolderImages(activeConcertName);
+      setDriveImageFolder(folder);
+      setDriveImageCount(images.length);
+    } catch {
+      try {
+        const folder = await ensureDriveImageFolder(activeConcertName);
+        setDriveImageFolder(folder);
+        setDriveImageCount(0);
+      } catch {
+        // ignore passive folder check failure
+      }
+    } finally {
+      setIsCheckingImageFolder(false);
+    }
+  }, [activeConcertName]);
+
   useEffect(() => {
     if (!isOpen) return;
     setClientIdInput(getStoredDriveClientId());
@@ -190,8 +229,15 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({
 
     if (connectionState.connected && !connectionState.needsReauth) {
       refreshDriveFiles();
+      handleCheckImageFolder();
     }
-  }, [isOpen, connectionState.connected, connectionState.needsReauth, refreshDriveFiles]);
+  }, [
+    isOpen,
+    connectionState.connected,
+    connectionState.needsReauth,
+    refreshDriveFiles,
+    handleCheckImageFolder,
+  ]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -283,6 +329,8 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({
     try {
       await disconnectGoogleDrive();
       setDriveFiles([]);
+      setDriveImageFolder(null);
+      setDriveImageCount(null);
       setPendingOverwrite(null);
       setPendingRestoreFile(null);
       setLatestUpload(null);
@@ -321,51 +369,95 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({
       }
 
       let uploaded: DriveUploadedFile;
+      let offloadedImgCount = 0;
 
       if (options.format === 'xlsx') {
         const excelBytes = generateCurrentDataExcelBytes(
           categories,
           categoryResults,
           expenses,
-          activeConcertName || spreadsheetTitle
+          activeConcertName || spreadsheetTitle,
+          incomes,
+          walkInSales
         );
         uploaded = await uploadFileToGoogleDrive({
           filename: finalName,
           mimeType:
             'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
           content: excelBytes,
-          description: `VIP & Standard Seat Booking & Back-Office Expenses Excel Export${activeConcertName ? ` — ${activeConcertName}` : ''}`,
+          description: `VIP & Standard Seat Booking, Walk-in & Finance Excel Export${activeConcertName ? ` — ${activeConcertName}` : ''}`,
           existingFileId: options.existingFileId,
         });
       } else {
+        // Offload any lingering Base64 images directly into Google Drive's Concert_App_Images folder
+        // so the JSON backup stays fast, lightweight, and stores only Drive fileId/metadata.
+        let cleanConcerts = concerts;
+        let cleanCategoryResults = categoryResults;
+        let cleanExpenses = expenses;
+        let cleanIncomes = incomes;
+        let cleanWalkInSales = walkInSales;
+
+        if (concerts && concerts.length > 0) {
+          const offloadRes = await offloadBase64ImagesInConcertsToDrive(concerts);
+          offloadedImgCount = offloadRes.uploadedCount;
+          if (offloadRes.uploadedCount > 0) {
+            cleanConcerts = offloadRes.updatedConcerts;
+            onConcertsImagesOffloaded?.(offloadRes.updatedConcerts);
+            const activeClean =
+              offloadRes.updatedConcerts.find((c) => c.id === activeConcertId) ||
+              offloadRes.updatedConcerts[0];
+            if (activeClean) {
+              cleanCategoryResults = activeClean.categoryResults;
+              cleanExpenses = activeClean.expenses;
+              cleanIncomes = activeClean.incomes || [];
+              cleanWalkInSales = activeClean.walkInSales || [];
+            }
+          }
+        }
+
         const payload: CloudSystemState = {
           categories,
-          categoryResults,
-          expenses,
+          categoryResults: cleanCategoryResults,
+          expenses: cleanExpenses,
+          incomes: cleanIncomes,
+          walkInSales: cleanWalkInSales,
           spreadsheetTitle:
             activeConcertName || spreadsheetTitle || 'VIP & Standard Seat Booking System',
           availableSheets,
           updatedAt: new Date().toISOString(),
-          ...(concerts && concerts.length > 0 ? { concerts, activeConcertId } : {}),
+          ...(cleanConcerts && cleanConcerts.length > 0
+            ? { concerts: cleanConcerts, activeConcertId }
+            : {}),
         };
+
+        // Encrypt JSON backup with AES-256 before uploading to Google Drive
+        const encryptedJson = encryptJsonPayload(payload);
+
         uploaded = await uploadFileToGoogleDrive({
           filename: finalName,
           mimeType: 'application/json',
-          content: JSON.stringify(payload, null, 2),
+          content: encryptedJson,
           description:
-            'VIP & Standard Multi-Concert Seat Booking System Complete JSON Backup',
+            'VIP & Standard Multi-Concert Seat Booking & Walk-in Encrypted JSON Backup (AES-256)',
           existingFileId: options.existingFileId,
         });
       }
 
       setLatestUpload(uploaded);
+      const offloadSuffix =
+        offloadedImgCount > 0
+          ? ` (ย้ายรูปภาพ ${offloadedImgCount} ไฟล์ไปยังโฟลเดอร์ ${DEFAULT_DRIVE_IMAGES_FOLDER_NAME} แล้ว)`
+          : '';
       setStatusNotice(
         options.existingFileId
-          ? `อัปเดตไฟล์เดิม "${uploaded.name}" บน Google Drive เรียบร้อยแล้ว`
-          : `สร้างไฟล์ใหม่ "${uploaded.name}" บน Google Drive เรียบร้อยแล้ว`
+          ? `อัปเดตไฟล์เดิม "${uploaded.name}" บน Google Drive เรียบร้อยแล้ว${options.format === 'json' ? ' (เข้ารหัส AES-256)' : ''}${offloadSuffix}`
+          : `สร้างไฟล์ใหม่ "${uploaded.name}" บน Google Drive เรียบร้อยแล้ว${options.format === 'json' ? ' (เข้ารหัส AES-256)' : ''}${offloadSuffix}`
       );
       onUploadSuccess(uploaded);
       await refreshDriveFiles();
+      if (offloadedImgCount > 0) {
+        handleCheckImageFolder();
+      }
     } catch (err: any) {
       setErrorMessage(
         err?.message ||
@@ -699,6 +791,59 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({
             </div>
           </section>
 
+          {/* Dedicated Google Drive Image Folder Status Bar */}
+          {connectionState.connected && !connectionState.needsReauth && (
+            <div className="p-3.5 sm:p-4 rounded-2xl bg-indigo-50/70 border-2 border-indigo-200 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                <div className="w-8 h-8 rounded-lg bg-indigo-600 text-white flex items-center justify-center shrink-0">
+                  <ImageIcon className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p className="text-xs font-extrabold text-indigo-950">
+                      โฟลเดอร์เก็บรูปสลิป/ใบเสร็จแยกอัตโนมัติ ({DEFAULT_DRIVE_IMAGES_FOLDER_NAME})
+                    </p>
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-900 text-white text-[10px] font-bold">
+                      <Lock className="w-2.5 h-2.5 text-emerald-400" />
+                      AES-256 Encrypted Backup
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-indigo-800 mt-0.5">
+                    {driveImageFolder
+                      ? `โฟลเดอร์งานนี้: ${DEFAULT_DRIVE_IMAGES_FOLDER_NAME}/${driveImageFolder.name}${
+                          typeof driveImageCount === 'number'
+                            ? ` (${driveImageCount} รูปภาพ)`
+                            : ''
+                        } — เก็บเฉพาะ File ID ใน JSON เพื่อไม่ให้ไฟล์สำรองบวม`
+                      : 'รูปสลิปโอนเงิน ใบเสร็จ และสลิป Walk-in จะถูกอัปโหลดเข้าโฟลเดอร์นี้อัตโนมัติเมื่อเชื่อมต่อ Drive'}
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleCheckImageFolder}
+                  disabled={isCheckingImageFolder || isBusy}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-bold text-indigo-800 bg-white hover:bg-indigo-100 border border-indigo-300 rounded-lg cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3 h-3 ${isCheckingImageFolder ? 'animate-spin' : ''}`} />
+                  {driveImageFolder ? 'รีเฟรช' : 'สร้าง/ตรวจสอบโฟลเดอร์'}
+                </button>
+                {driveImageFolder && (
+                  <a
+                    href={driveImageFolder.webViewLink}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 px-3 py-1.5 text-[11px] font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    เปิดโฟลเดอร์รูปภาพ
+                  </a>
+                )}
+              </div>
+            </div>
+          )}
+
           {/* SECTION 2: Load / Sync Data FROM Google Drive */}
           {connectionState.connected && (
             <section className="p-4 sm:p-5 rounded-2xl bg-blue-50/60 border-2 border-blue-200 space-y-3.5">
@@ -891,8 +1036,8 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({
                 </h3>
                 <p className="text-xs text-slate-500">
                   {concerts && concerts.length > 1
-                    ? `JSON สำรองครบทั้ง ${concerts.length} งานคอนเสิร์ต · งานที่เลือกอยู่: ${activeConcertName || spreadsheetTitle} (${categories.length} โซน · ${totalSeats} โต๊ะ · ${expenses.length} รายการรายจ่าย)`
-                    : `งานที่เลือกอยู่: ${activeConcertName || spreadsheetTitle || 'คอนเสิร์ตหลัก'} · ${categories.length} โซน · ${totalSeats} โต๊ะ · ${expenses.length} รายการรายจ่าย`}
+                    ? `JSON สำรองครบทั้ง ${concerts.length} งานคอนเสิร์ต · งานที่เลือกอยู่: ${activeConcertName || spreadsheetTitle} (${categories.length} โซน · ${totalSeats} โต๊ะ · ${walkInSales.length} Walk-in · ${incomes.length} รายรับ · ${expenses.length} รายจ่าย)`
+                    : `งานที่เลือกอยู่: ${activeConcertName || spreadsheetTitle || 'คอนเสิร์ตหลัก'} · ${categories.length} โซน · ${totalSeats} โต๊ะ · ${walkInSales.length} Walk-in · ${incomes.length} รายรับ · ${expenses.length} รายจ่าย`}
                 </p>
               </div>
               {matchedExistingFile && (
@@ -921,10 +1066,10 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({
                 />
                 <div className="min-w-0">
                   <p className="text-xs font-extrabold text-slate-900">
-                    JSON System Backup (.json) — แนะนำสำหรับ Sync
+                    Encrypted JSON Backup (.json) — แนะนำสำหรับ Sync
                   </p>
                   <p className="text-[11px] text-slate-600 mt-0.5">
-                    สำรองข้อมูลครบ 100% (สลิป 1-2, หมายเหตุ, สีโซน, เช็คอิน, รายจ่าย) ดึงกลับมาได้สมบูรณ์ที่สุด
+                    เข้ารหัส AES-256 + ย้ายรูปสลิปเข้าโฟลเดอร์ Drive อัตโนมัติ ครบทุกโซน Walk-in รายรับ และรายจ่าย
                   </p>
                 </div>
               </button>
@@ -949,7 +1094,7 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({
                     Excel Workbook (.xlsx)
                   </p>
                   <p className="text-[11px] text-slate-600 mt-0.5">
-                    ไฟล์ Excel แยกชีตทุกโซน + ชีตรายจ่าย + ชีตสรุปงบการเงิน เปิดใน Google Sheets/Excel ได้ทันที
+                    ไฟล์ Excel แยกชีตทุกโซน + ชีต Walk-in + รายรับ/รายจ่าย + ชีตสรุปงบการเงิน เปิดใน Sheets/Excel ได้ทันที
                   </p>
                 </div>
               </button>

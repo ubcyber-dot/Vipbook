@@ -4,8 +4,10 @@ import {
   ConcertEvent,
   DriveFilterMode,
   ExpenseRecord,
+  IncomeRecord,
   SpreadsheetFileItem,
   SpreadsheetMetadata,
+  WalkInSaleRecord,
 } from '../types/booking';
 import { getAccessToken, getPersistentUser } from './auth';
 
@@ -32,6 +34,8 @@ export interface CloudSystemState {
   categories: CategoryConfig[];
   categoryResults: CategorySheetResult[];
   expenses: ExpenseRecord[];
+  incomes?: IncomeRecord[];
+  walkInSales?: WalkInSaleRecord[];
   spreadsheetTitle: string;
   availableSheets: string[];
   updatedAt: string;

@@ -37,7 +37,7 @@ import {
   isoDateToThaiInputString,
   parseBookingDay,
 } from '../utils/dateAndTable';
-import { compressImageFileToDataUrl, sanitizeSafeUrl } from '../utils/media';
+import { sanitizeSafeUrl, uploadImageWithDriveFallback } from '../utils/media';
 import {
   SlipPreviewModal,
   resolveSlipImageCandidates,
@@ -104,7 +104,10 @@ export const BookingCard: React.FC<BookingCardProps> = ({
     parsePaymentMethod(record.paymentMethod)
   );
   const [slipUrl, setSlipUrl] = useState(record.slipUrl);
+  const [slipFileId, setSlipFileId] = useState<string | undefined>(record.slipFileId);
   const [slipUrl2, setSlipUrl2] = useState(record.slipUrl2 || '');
+  const [slipFileId2, setSlipFileId2] = useState<string | undefined>(record.slipFileId2);
+  const [uploadingSlipSlot, setUploadingSlipSlot] = useState<1 | 2 | null>(null);
   const [isPaid, setIsPaid] = useState(record.isPaid);
   const [isCheckedIn, setIsCheckedIn] = useState(Boolean(record.isCheckedIn));
   const [checkedInAt, setCheckedInAt] = useState(record.checkedInAt || '');
@@ -157,7 +160,9 @@ export const BookingCard: React.FC<BookingCardProps> = ({
     setPaymentMethod(parsePaymentMethod(record.paymentMethod));
     setDateAutoFilled(false);
     setSlipUrl(record.slipUrl);
+    setSlipFileId(record.slipFileId);
     setSlipUrl2(record.slipUrl2 || '');
+    setSlipFileId2(record.slipFileId2);
     setIsPaid(record.isPaid);
     setIsCheckedIn(Boolean(record.isCheckedIn));
     setCheckedInAt(record.checkedInAt || '');
@@ -230,7 +235,9 @@ export const BookingCard: React.FC<BookingCardProps> = ({
       transferDate: finalTransferDate,
       paymentMethod,
       slipUrl: safeSlip1,
+      slipFileId: safeSlip1 ? slipFileId : undefined,
       slipUrl2: safeSlip2,
+      slipFileId2: safeSlip2 ? slipFileId2 : undefined,
       isPaid,
       isCheckedIn,
       checkedInAt: finalCheckedInAt,
@@ -353,13 +360,18 @@ export const BookingCard: React.FC<BookingCardProps> = ({
   const handleSlipImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setUploadingSlipSlot(1);
     try {
-      const dataUrl = await compressImageFileToDataUrl(file);
-      setSlipUrl(dataUrl);
+      const uploaded = await uploadImageWithDriveFallback(file, {
+        labelPrefix: `Slip1_${tableNumber.trim() || record.tableNumber}`,
+      });
+      setSlipUrl(uploaded.url);
+      setSlipFileId(uploaded.fileId);
       autoStampDateIfBlank(transferDate);
     } catch (err) {
       console.error('Failed to process slip 1 image:', err);
     } finally {
+      setUploadingSlipSlot(null);
       e.target.value = '';
     }
   };
@@ -367,13 +379,18 @@ export const BookingCard: React.FC<BookingCardProps> = ({
   const handleSlip2ImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setUploadingSlipSlot(2);
     try {
-      const dataUrl = await compressImageFileToDataUrl(file);
-      setSlipUrl2(dataUrl);
+      const uploaded = await uploadImageWithDriveFallback(file, {
+        labelPrefix: `Slip2_${tableNumber.trim() || record.tableNumber}`,
+      });
+      setSlipUrl2(uploaded.url);
+      setSlipFileId2(uploaded.fileId);
       autoStampDateIfBlank(transferDate);
     } catch (err) {
       console.error('Failed to process slip 2 image:', err);
     } finally {
+      setUploadingSlipSlot(null);
       e.target.value = '';
     }
   };
@@ -381,10 +398,14 @@ export const BookingCard: React.FC<BookingCardProps> = ({
   const handleQuickAttachSlip = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || !onUpdateRecord) return;
+    setUploadingSlipSlot(1);
     try {
-      const dataUrl = await compressImageFileToDataUrl(file);
+      const uploaded = await uploadImageWithDriveFallback(file, {
+        labelPrefix: `Slip1_${record.tableNumber}`,
+      });
       const updated = buildUpdatedSeatRecord(record, {
-        slipUrl: dataUrl,
+        slipUrl: uploaded.url,
+        slipFileId: uploaded.fileId,
         transferDate: ensureTodayBookingDate(record.transferDate),
       });
       onUpdateRecord(updated);
@@ -393,6 +414,7 @@ export const BookingCard: React.FC<BookingCardProps> = ({
     } catch (err) {
       console.error('Failed to attach slip 1 image:', err);
     } finally {
+      setUploadingSlipSlot(null);
       e.target.value = '';
     }
   };
@@ -400,10 +422,14 @@ export const BookingCard: React.FC<BookingCardProps> = ({
   const handleQuickAttachSlip2 = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || !onUpdateRecord) return;
+    setUploadingSlipSlot(2);
     try {
-      const dataUrl = await compressImageFileToDataUrl(file);
+      const uploaded = await uploadImageWithDriveFallback(file, {
+        labelPrefix: `Slip2_${record.tableNumber}`,
+      });
       const updated = buildUpdatedSeatRecord(record, {
-        slipUrl2: dataUrl,
+        slipUrl2: uploaded.url,
+        slipFileId2: uploaded.fileId,
         transferDate: ensureTodayBookingDate(record.transferDate),
       });
       onUpdateRecord(updated);
@@ -412,6 +438,7 @@ export const BookingCard: React.FC<BookingCardProps> = ({
     } catch (err) {
       console.error('Failed to attach slip 2 image:', err);
     } finally {
+      setUploadingSlipSlot(null);
       e.target.value = '';
     }
   };
@@ -976,10 +1003,11 @@ export const BookingCard: React.FC<BookingCardProps> = ({
                   />
                   <label className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border-2 border-slate-300 rounded-xl cursor-pointer shrink-0">
                     <Upload className="w-3.5 h-3.5" />
-                    แนบรูปสลิป 1
+                    {uploadingSlipSlot === 1 ? 'กำลังอัปโหลด...' : 'แนบรูปสลิป 1'}
                     <input
                       type="file"
                       accept="image/*"
+                      disabled={uploadingSlipSlot === 1}
                       onChange={handleSlipImageUpload}
                       className="hidden"
                     />

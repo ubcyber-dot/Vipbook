@@ -1,7 +1,14 @@
+import {
+  getDriveConnectionState,
+  uploadImageToDriveFolder,
+} from '../services/googleDriveGis';
+
 /**
  * Media & URL safety helpers:
- * - Compresses uploaded slip/receipt images client-side so localStorage doesn't overflow
- *   and Google Drive JSON backups stay fast and lightweight.
+ * - Compresses uploaded slip/receipt images client-side.
+ * - Automatically uploads images to the dedicated Google Drive folder ("Concert_App_Images")
+ *   when Google Drive is connected so JSON backups never bloat with Base64 strings.
+ * - Gracefully falls back to compact local Data URLs when Drive is not connected.
  * - Validates URLs to prevent unsafe schemes (e.g., javascript:, vbscript:).
  */
 
@@ -9,7 +16,7 @@ export function sanitizeSafeUrl(rawUrl: string): string {
   const trimmed = String(rawUrl || '').trim();
   if (!trimmed) return '';
 
-  // Allow safe data:image/* URIs for uploaded slips/receipts
+  // Allow safe data:image/* URIs for offline/fallback slips/receipts
   if (/^data:image\/(png|jpeg|jpg|webp|gif|bmp|avif);base64,/i.test(trimmed)) {
     return trimmed;
   }
@@ -35,7 +42,7 @@ export function isSafeDisplayUrl(rawUrl: string): boolean {
 }
 
 /**
- * Compresses an uploaded image File into a compact JPEG/WebP data URL.
+ * Compresses an uploaded image File into a compact JPEG data URL.
  * Falls back to raw FileReader data URL if canvas compression fails.
  */
 export function compressImageFileToDataUrl(
@@ -83,7 +90,6 @@ export function compressImageFileToDataUrl(
           ctx.drawImage(img, 0, 0, width, height);
 
           const compressed = canvas.toDataURL('image/jpeg', quality);
-          // Only use compressed output if it is actually smaller than original
           resolve(compressed.length < rawDataUrl.length ? compressed : rawDataUrl);
         } catch {
           resolve(rawDataUrl);
@@ -93,4 +99,99 @@ export function compressImageFileToDataUrl(
     };
     reader.readAsDataURL(file);
   });
+}
+
+function dataUrlToBlob(dataUrl: string): { blob: Blob; mimeType: string; ext: string } {
+  const match = dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+  if (!match) {
+    throw new Error('ข้อมูลรูปภาพไม่ถูกต้อง');
+  }
+  const mimeType = match[1].toLowerCase();
+  const binaryStr = atob(match[2]);
+  const bytes = new Uint8Array(binaryStr.length);
+  for (let i = 0; i < binaryStr.length; i++) {
+    bytes[i] = binaryStr.charCodeAt(i);
+  }
+  const ext = mimeType.includes('png')
+    ? 'png'
+    : mimeType.includes('webp')
+    ? 'webp'
+    : 'jpg';
+  return {
+    blob: new Blob([bytes], { type: mimeType }),
+    mimeType,
+    ext,
+  };
+}
+
+export interface SmartImageUploadResult {
+  url: string;
+  fileId?: string;
+  uploadedToDrive: boolean;
+  folderName?: string;
+  fallbackError?: string;
+}
+
+/**
+ * Smart image upload pipeline:
+ * 1. Compresses the image cleanly client-side.
+ * 2. If Google Drive is connected, uploads the image directly into the dedicated
+ *    "Concert_App_Images" folder (and active concert subfolder) and returns the Drive link + fileId
+ *    so main JSON state never bloats with raw Base64.
+ * 3. If Google Drive is not connected (or Drive upload fails), seamlessly falls back to a
+ *    compact local Data URL so the user's workflow is never blocked (and will auto-offload
+ *    to Drive when saving a JSON backup later).
+ */
+export async function uploadImageWithDriveFallback(
+  file: File,
+  options?: {
+    concertName?: string;
+    labelPrefix?: string;
+  }
+): Promise<SmartImageUploadResult> {
+  const compressedDataUrl = await compressImageFileToDataUrl(file);
+  const driveState = getDriveConnectionState();
+
+  if (driveState.connected && !driveState.needsReauth) {
+    try {
+      const { blob, mimeType, ext } = dataUrlToBlob(compressedDataUrl);
+      const safePrefix = (options?.labelPrefix || 'Slip')
+        .replace(/[^a-zA-Z0-9ก-๙_-]/g, '_')
+        .slice(0, 40);
+      const now = new Date();
+      const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(
+        now.getDate()
+      ).padStart(2, '0')}_${String(now.getHours()).padStart(2, '0')}${String(
+        now.getMinutes()
+      ).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}`;
+      const filename = `${safePrefix}_${stamp}.${ext}`;
+
+      const uploaded = await uploadImageToDriveFolder({
+        content: blob,
+        filename,
+        mimeType,
+        concertName: options?.concertName,
+        description: `Uploaded slip/image (${safePrefix})`,
+      });
+
+      return {
+        url: uploaded.webViewLink,
+        fileId: uploaded.id,
+        uploadedToDrive: true,
+        folderName: uploaded.folderName,
+      };
+    } catch (err: any) {
+      console.warn('Drive folder image upload failed, falling back to local compressed data URL:', err);
+      return {
+        url: compressedDataUrl,
+        uploadedToDrive: false,
+        fallbackError: err?.message || 'ไม่สามารถอัปโหลดไปยังโฟลเดอร์ Google Drive ได้',
+      };
+    }
+  }
+
+  return {
+    url: compressedDataUrl,
+    uploadedToDrive: false,
+  };
 }
