@@ -15,6 +15,7 @@ import {
   Ticket,
   Plus,
   ArrowRightLeft,
+  Landmark,
 } from 'lucide-react';
 import {
   CategoryConfig,
@@ -24,10 +25,12 @@ import {
   OverallDashboardStats,
   SeatRecord,
 } from '../types/booking';
+import { parsePaymentMethod } from '../utils/excelTemplate';
 import { formatBaht } from './BookingCard';
 import { AddTableModal } from './AddTableModal';
 import { DailyBookingStatusSection } from './DailyBookingStatusSection';
 import { SeatDetailModal } from './SeatDetailModal';
+import { isActiveBookedSeat } from '../utils/dateAndTable';
 
 interface DashboardViewProps {
   records: SeatRecord[];
@@ -45,6 +48,9 @@ interface DashboardViewProps {
   onAddRecord?: (categoryId: string, record: SeatRecord) => void;
   onAddMultipleRecords?: (categoryId: string, records: SeatRecord[]) => void;
   onRequestMoveTable?: (record?: SeatRecord) => void;
+  concertName?: string;
+  concertEventDate?: string;
+  concertDefaultPrice?: number;
 }
 
 export function formatPercent(part: number, total: number): string {
@@ -72,8 +78,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onAddRecord,
   onAddMultipleRecords,
   onRequestMoveTable,
+  concertName,
+  concertEventDate,
+  concertDefaultPrice,
 }) => {
   const [isAddModalOpen, setIsAddModalOpen] = useState<boolean>(false);
+  const [addModalPrefillDate, setAddModalPrefillDate] = useState<string | undefined>(undefined);
   const [activeSeatId, setActiveSeatId] = useState<string | null>(null);
 
   const activeSeat = useMemo(
@@ -95,7 +105,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       const catRecords = records.filter((r) => r.categoryId === cat.id);
 
       const totalSeats = catRecords.length;
-      const bookedSeats = catRecords.filter((r) => r.isBooked).length;
+      const bookedSeats = catRecords.filter((r) => isActiveBookedSeat(r)).length;
       const unbookedSeats = totalSeats - bookedSeats;
       const paidSeats = catRecords.filter((r) => r.isPaid).length;
       const unpaidSeats = totalSeats - paidSeats;
@@ -104,6 +114,24 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       const ticketCollectedSeats = catRecords.filter((r) => r.isTicketCollected).length;
       const unticketedSeats = totalSeats - ticketCollectedSeats;
       const totalTransferAmount = catRecords.reduce((sum, r) => sum + (r.transferAmount || 0), 0);
+      const cashAmount = catRecords
+        .filter((r) => parsePaymentMethod(r.paymentMethod) === 'cash')
+        .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
+      const transferMethodAmount = catRecords
+        .filter((r) => parsePaymentMethod(r.paymentMethod) === 'transfer')
+        .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
+      const paidCashAmount = catRecords
+        .filter((r) => r.isPaid && parsePaymentMethod(r.paymentMethod) === 'cash')
+        .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
+      const paidTransferAmount = catRecords
+        .filter((r) => r.isPaid && parsePaymentMethod(r.paymentMethod) === 'transfer')
+        .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
+      const cashSeats = catRecords.filter(
+        (r) => isActiveBookedSeat(r) && parsePaymentMethod(r.paymentMethod) === 'cash'
+      ).length;
+      const transferSeats = catRecords.filter(
+        (r) => isActiveBookedSeat(r) && parsePaymentMethod(r.paymentMethod) === 'transfer'
+      ).length;
 
       return {
         categoryId: cat.id,
@@ -121,6 +149,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         ticketCollectedSeats,
         unticketedSeats,
         totalTransferAmount,
+        cashAmount,
+        transferMethodAmount,
+        paidCashAmount,
+        paidTransferAmount,
+        cashSeats,
+        transferSeats,
       };
     });
 
@@ -144,6 +178,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     );
     const unticketedSeats = byCategory.reduce((acc, c) => acc + c.unticketedSeats, 0);
     const totalTransferAmount = byCategory.reduce((acc, c) => acc + c.totalTransferAmount, 0);
+    const cashAmount = byCategory.reduce((acc, c) => acc + c.cashAmount, 0);
+    const transferMethodAmount = byCategory.reduce((acc, c) => acc + c.transferMethodAmount, 0);
+    const paidCashAmount = byCategory.reduce((acc, c) => acc + c.paidCashAmount, 0);
+    const paidTransferAmount = byCategory.reduce((acc, c) => acc + c.paidTransferAmount, 0);
+    const cashSeats = byCategory.reduce((acc, c) => acc + c.cashSeats, 0);
+    const transferSeats = byCategory.reduce((acc, c) => acc + c.transferSeats, 0);
 
     return {
       totalSeats,
@@ -160,6 +200,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       totalTransferAmount,
       vipTransferAmount: vipStat?.totalTransferAmount ?? 0,
       standardTransferAmount: stdStat?.totalTransferAmount ?? 0,
+      cashAmount,
+      transferMethodAmount,
+      paidCashAmount,
+      paidTransferAmount,
+      cashSeats,
+      transferSeats,
       byCategory,
     };
   }, [records, categories, categoryResults]);
@@ -227,10 +273,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-900">
-            Dashboard สรุปข้อมูลการจองโต๊ะ การรับบัตร การเช็คอิน &amp; งบรายรับ-รายจ่าย
+            Dashboard สรุปข้อมูล{concertName ? ` — ${concertName}` : 'การจองโต๊ะ การรับบัตร & งบรายรับ-รายจ่าย'}
           </h1>
           <p className="text-sm text-slate-600 mt-0.5">
-            คำนวณข้อมูลและสัดส่วนเปอร์เซ็นต์ (% ของยอดรวมทั้งหมด) แบบเรียลไทม์แยกตามโซนที่นั่ง สถานะการรับบัตร การเช็คอิน และการชำระเงิน
+            {concertEventDate ? `วันจัดงาน: ${concertEventDate} · ` : ''}
+            คำนวณยอดเงินโอน ยอดเงินสด ยอดรวมทั้งหมด และสัดส่วนเปอร์เซ็นต์แบบเรียลไทม์แยกตามโซนที่นั่ง
           </p>
         </div>
 
@@ -248,7 +295,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           {onAddRecord && (
             <button
               type="button"
-              onClick={() => setIsAddModalOpen(true)}
+              onClick={() => {
+                setAddModalPrefillDate(undefined);
+                setIsAddModalOpen(true);
+              }}
               className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 border-2 border-indigo-800 rounded-xl shadow-xs transition-all whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Plus className="w-4 h-4" />
@@ -372,6 +422,75 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
           <span className="p-3 rounded-xl shrink-0 border-2 bg-white/15 text-white border-white/30">
             <Wallet className="w-6 h-6" />
+          </span>
+        </div>
+      </section>
+
+      {/* Payment Method Breakdown Strip: Total Bank Transfer vs Total Cash vs Grand Total */}
+      <section className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div className="rounded-2xl p-5 flex items-center justify-between gap-3 bg-blue-50/70 border-[2.5px] border-blue-400 shadow-xs">
+          <div className="space-y-1 min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="text-xs font-extrabold text-blue-950">
+                ยอดเงินโอน (Total Bank Transfer)
+              </p>
+              <span className="px-2 py-0.5 rounded-md text-[11px] font-bold bg-white text-blue-800 border border-blue-300 font-mono tabular-nums">
+                {formatPercent(stats.transferMethodAmount, stats.totalTransferAmount)}
+              </span>
+            </div>
+            <p className="text-2xl font-extrabold font-mono tabular-nums text-blue-800">
+              {formatBaht(stats.transferMethodAmount)}
+            </p>
+            <p className="text-xs text-blue-800/85 font-mono tabular-nums">
+              {stats.transferSeats.toLocaleString('th-TH')} โต๊ะ · ยืนยันชำระแล้ว {formatBaht(stats.paidTransferAmount)}
+            </p>
+          </div>
+          <span className="p-3 rounded-xl shrink-0 border-2 bg-white text-blue-600 border-blue-200">
+            <Landmark className="w-6 h-6" />
+          </span>
+        </div>
+
+        <div className="rounded-2xl p-5 flex items-center justify-between gap-3 bg-emerald-50/70 border-[2.5px] border-emerald-400 shadow-xs">
+          <div className="space-y-1 min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="text-xs font-extrabold text-emerald-950">
+                ยอดเงินสด (Total Cash)
+              </p>
+              <span className="px-2 py-0.5 rounded-md text-[11px] font-bold bg-white text-emerald-800 border border-emerald-300 font-mono tabular-nums">
+                {formatPercent(stats.cashAmount, stats.totalTransferAmount)}
+              </span>
+            </div>
+            <p className="text-2xl font-extrabold font-mono tabular-nums text-emerald-800">
+              {formatBaht(stats.cashAmount)}
+            </p>
+            <p className="text-xs text-emerald-800/85 font-mono tabular-nums">
+              {stats.cashSeats.toLocaleString('th-TH')} โต๊ะ · ยืนยันชำระแล้ว {formatBaht(stats.paidCashAmount)}
+            </p>
+          </div>
+          <span className="p-3 rounded-xl shrink-0 border-2 bg-white text-emerald-600 border-emerald-200">
+            <Banknote className="w-6 h-6" />
+          </span>
+        </div>
+
+        <div className="rounded-2xl p-5 flex items-center justify-between gap-3 bg-slate-900 text-white border-[2.5px] border-slate-700 shadow-xs">
+          <div className="space-y-1 min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="text-xs font-extrabold text-slate-200">
+                ยอดรวมทั้งหมด (Grand Total)
+              </p>
+              <span className="px-2 py-0.5 rounded-md text-[11px] font-bold bg-white/15 text-amber-300 border border-white/20 font-mono tabular-nums">
+                100% ทุกช่องทาง
+              </span>
+            </div>
+            <p className="text-2xl font-extrabold font-mono tabular-nums text-white">
+              {formatBaht(stats.totalTransferAmount)}
+            </p>
+            <p className="text-xs text-slate-300 font-mono tabular-nums">
+              โอน {formatBaht(stats.transferMethodAmount)} + สด {formatBaht(stats.cashAmount)}
+            </p>
+          </div>
+          <span className="p-3 rounded-xl shrink-0 border-2 bg-white/10 text-amber-300 border-white/20">
+            <Banknote className="w-6 h-6" />
           </span>
         </div>
       </section>
@@ -600,7 +719,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         records={records}
         categories={categories}
         onSelectSeat={(seat) => setActiveSeatId(seat.id)}
-        onRequestAddTable={onAddRecord ? () => setIsAddModalOpen(true) : undefined}
+        onUpdateRecord={onUpdateRecord}
+        onRequestAddTable={
+          onAddRecord
+            ? (prefillDate) => {
+                setAddModalPrefillDate(prefillDate);
+                setIsAddModalOpen(true);
+              }
+            : undefined
+        }
       />
 
       {/* Per-Category Breakdown Cards (VIP vs Standard & Any Custom Category) */}
@@ -708,6 +835,28 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                         }}
                       />
                     </div>
+
+                    {/* Cash vs Bank Transfer Mini Subtotals per Zone */}
+                    <div className="grid grid-cols-2 gap-2 pt-1">
+                      <div className="px-3 py-1.5 rounded-lg bg-blue-50 border border-blue-200 flex items-center justify-between gap-1 text-xs">
+                        <span className="font-bold text-blue-900 inline-flex items-center gap-1">
+                          <Landmark className="w-3.5 h-3.5 text-blue-600" />
+                          เงินโอน ({cat.transferSeats})
+                        </span>
+                        <span className="font-mono font-extrabold text-blue-800 tabular-nums">
+                          {formatBaht(cat.transferMethodAmount)}
+                        </span>
+                      </div>
+                      <div className="px-3 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 flex items-center justify-between gap-1 text-xs">
+                        <span className="font-bold text-emerald-900 inline-flex items-center gap-1">
+                          <Banknote className="w-3.5 h-3.5 text-emerald-600" />
+                          เงินสด ({cat.cashSeats})
+                        </span>
+                        <span className="font-mono font-extrabold text-emerald-800 tabular-nums">
+                          {formatBaht(cat.cashAmount)}
+                        </span>
+                      </div>
+                    </div>
                   </div>
 
                   {/* 6 Core Numbers with % */}
@@ -786,6 +935,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           activeSeat ? categoryColorMap[activeSeat.categoryId] || '#2563EB' : '#2563EB'
         }
         categoryColorMap={categoryColorMap}
+        concertDefaultPrice={concertDefaultPrice}
         onUpdateRecord={onUpdateRecord}
         onDeleteRecord={onDeleteRecord}
         onRequestMoveTable={
@@ -800,9 +950,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           isOpen={isAddModalOpen}
           categories={categories}
           existingRecords={records}
+          initialTransferDate={addModalPrefillDate}
+          concertDefaultPrice={concertDefaultPrice}
           onAddRecord={onAddRecord}
           onAddMultipleRecords={onAddMultipleRecords}
-          onClose={() => setIsAddModalOpen(false)}
+          onClose={() => {
+            setIsAddModalOpen(false);
+            setAddModalPrefillDate(undefined);
+          }}
         />
       )}
     </div>

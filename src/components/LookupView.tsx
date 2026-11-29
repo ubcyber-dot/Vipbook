@@ -16,6 +16,12 @@ import { BookingCard } from './BookingCard';
 import { formatPercent } from './DashboardView';
 import { SeatDetailModal } from './SeatDetailModal';
 import { AddTableModal } from './AddTableModal';
+import {
+  canonicalizeTableKey,
+  isActiveBookedSeat,
+  matchesSeatSearchQuery,
+  stripTablePrefix,
+} from '../utils/dateAndTable';
 
 interface LookupViewProps {
   records: SeatRecord[];
@@ -28,18 +34,17 @@ interface LookupViewProps {
   onAddRecord?: (categoryId: string, record: SeatRecord) => void;
   onAddMultipleRecords?: (categoryId: string, records: SeatRecord[]) => void;
   onRequestMoveTable?: (record?: SeatRecord) => void;
+  concertDefaultPrice?: number;
 }
 
 function normalizeQuery(input: string): string {
-  return String(input || '')
-    .trim()
+  return stripTablePrefix(input)
     .replace(/\s+/g, '')
     .toUpperCase();
 }
 
 function compactQuery(input: string): string {
-  return String(input || '')
-    .trim()
+  return stripTablePrefix(input)
     .replace(/[\s\-_]+/g, '')
     .toUpperCase();
 }
@@ -55,6 +60,7 @@ export const LookupView: React.FC<LookupViewProps> = ({
   onAddRecord,
   onAddMultipleRecords,
   onRequestMoveTable,
+  concertDefaultPrice,
 }) => {
   const [inputValue, setInputValue] = useState('');
   const [submittedQuery, setSubmittedQuery] = useState('');
@@ -90,25 +96,24 @@ export const LookupView: React.FC<LookupViewProps> = ({
   const searchResult = useMemo(() => {
     const qNorm = normalizeQuery(activeQuery);
     const qCompact = compactQuery(activeQuery);
+    const qCanon = canonicalizeTableKey(activeQuery);
 
-    if (!qNorm) {
+    if (!qNorm && !activeQuery.trim()) {
       return { exactMatches: [] as SeatRecord[], partialMatches: [] as SeatRecord[] };
     }
 
-    // 1. Primary exact match on normalized table number
+    // 1. Primary exact match on normalized / compact / canonical table ID ("A1", "a1", "A01", "โต๊ะ A1", "VIP 1")
     const exactMatches = records.filter(
       (r) =>
-        r.normalizedTableNumber === qNorm ||
-        (qCompact.length >= 2 && r.compactTableNumber === qCompact)
+        (qNorm.length >= 1 && r.normalizedTableNumber === qNorm) ||
+        (qCompact.length >= 2 && r.compactTableNumber === qCompact) ||
+        (qCanon.length >= 1 && canonicalizeTableKey(r.tableNumber) === qCanon)
     );
 
-    // 2. Secondary matches
+    // 2. Secondary matches (partial table ID, customer name with spaces, phone with/without dashes, notes)
     const exactIds = new Set(exactMatches.map((r) => r.id));
     const partialMatches = records.filter(
-      (r) =>
-        !exactIds.has(r.id) &&
-        (r.normalizedTableNumber.includes(qNorm) ||
-          (qCompact.length >= 2 && r.compactTableNumber.includes(qCompact)))
+      (r) => !exactIds.has(r.id) && matchesSeatSearchQuery(r, activeQuery)
     );
 
     return { exactMatches, partialMatches };
@@ -189,10 +194,12 @@ export const LookupView: React.FC<LookupViewProps> = ({
     setSubmittedQuery(tableNumber);
     const qNorm = normalizeQuery(tableNumber);
     const qCompact = compactQuery(tableNumber);
+    const qCanon = canonicalizeTableKey(tableNumber);
     const matched = records.filter(
       (r) =>
         r.normalizedTableNumber === qNorm ||
-        (qCompact.length >= 2 && r.compactTableNumber === qCompact)
+        (qCompact.length >= 2 && r.compactTableNumber === qCompact) ||
+        (qCanon.length >= 1 && canonicalizeTableKey(r.tableNumber) === qCanon)
     );
     if (matched.length > 0) {
       setPopupRecordIds(matched.map((r) => r.id));
@@ -204,7 +211,9 @@ export const LookupView: React.FC<LookupViewProps> = ({
   const quickSampleTables = useMemo(() => {
     const samples: Array<{ tableNumber: string; categoryName: string; colorHex: string }> = [];
     for (const cat of categories) {
-      const catRecords = records.filter((r) => r.categoryId === cat.id && r.isBooked);
+      const catRecords = records.filter(
+        (r) => r.categoryId === cat.id && isActiveBookedSeat(r)
+      );
       const source =
         catRecords.length > 0 ? catRecords : records.filter((r) => r.categoryId === cat.id);
       for (const item of source.slice(0, 4)) {
@@ -290,7 +299,7 @@ export const LookupView: React.FC<LookupViewProps> = ({
                   setSubmittedQuery(e.target.value);
                   setPopupNotFoundQuery(null);
                 }}
-                placeholder="พิมพ์เลขโต๊ะ เช่น A01, VIP-01, 15 แล้วกด Enter เพื่อเปิด Popup..."
+                placeholder="พิมพ์เลขโต๊ะ (เช่น A1, โต๊ะ A01, VIP-01), ชื่อผู้จอง หรือเบอร์โทร แล้วกด Enter..."
                 autoFocus
                 className="w-full pl-14 pr-36 py-4 sm:py-5 text-lg sm:text-xl font-mono tabular-nums font-semibold text-slate-900 bg-slate-50 border-[3px] border-slate-400 rounded-xl focus:bg-white focus:border-slate-900 focus:outline-none transition-colors placeholder:font-sans placeholder:font-normal placeholder:text-slate-400"
               />
@@ -410,6 +419,7 @@ export const LookupView: React.FC<LookupViewProps> = ({
                     <BookingCard
                       record={record}
                       categoryColor={categoryColorMap[record.categoryId] || '#2563EB'}
+                      concertDefaultPrice={concertDefaultPrice}
                       onUpdateRecord={onUpdateRecord}
                       onDeleteRecord={onDeleteRecord}
                       onRequestMoveTable={
@@ -470,6 +480,7 @@ export const LookupView: React.FC<LookupViewProps> = ({
                     <BookingCard
                       record={record}
                       categoryColor={categoryColorMap[record.categoryId] || '#2563EB'}
+                      concertDefaultPrice={concertDefaultPrice}
                       onUpdateRecord={onUpdateRecord}
                       onDeleteRecord={onDeleteRecord}
                       onRequestMoveTable={
@@ -489,7 +500,7 @@ export const LookupView: React.FC<LookupViewProps> = ({
         <section className="grid grid-cols-1 md:grid-cols-3 gap-4">
           {categories.map((cat) => {
             const catRecords = records.filter((r) => r.categoryId === cat.id);
-            const bookedCount = catRecords.filter((r) => r.isBooked).length;
+            const bookedCount = catRecords.filter((r) => isActiveBookedSeat(r)).length;
             const paidCount = catRecords.filter((r) => r.isPaid).length;
             const checkedInCount = catRecords.filter((r) => r.isCheckedIn).length;
             const ticketCollectedCount = catRecords.filter(
@@ -569,6 +580,7 @@ export const LookupView: React.FC<LookupViewProps> = ({
       <SeatDetailModal
         records={popupRecords}
         categoryColorMap={categoryColorMap}
+        concertDefaultPrice={concertDefaultPrice}
         searchQuery={popupNotFoundQuery || activeQuery.trim()}
         showNotFound={Boolean(popupNotFoundQuery)}
         categoryNames={categories.map((c) => c.name)}
@@ -596,6 +608,7 @@ export const LookupView: React.FC<LookupViewProps> = ({
           existingRecords={records}
           initialCategoryId={addModalCategoryId}
           initialTableNumber={addModalPrefillTableNo}
+          concertDefaultPrice={concertDefaultPrice}
           onAddRecord={(catId, rec) => {
             onAddRecord(catId, rec);
             // Automatically display the newly created table in the search popup!

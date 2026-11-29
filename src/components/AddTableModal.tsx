@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   X,
   Plus,
@@ -11,15 +11,27 @@ import {
   Sparkles,
   Users,
   StickyNote,
+  Calendar,
+  Banknote,
+  Landmark,
 } from 'lucide-react';
-import { CategoryConfig, SeatRecord } from '../types/booking';
+import { CategoryConfig, PaymentMethod, SeatRecord } from '../types/booking';
 import {
   buildUpdatedSeatRecord,
   normalizeTableNo,
   compactTableNo,
+  parseTransferAmount,
 } from '../utils/excelTemplate';
+import {
+  canonicalizeTableKey,
+  getTodayThaiDateString,
+  hasValidTransferDate,
+  isoDateToThaiInputString,
+  parseBookingDay,
+} from '../utils/dateAndTable';
 import { compressImageFileToDataUrl, sanitizeSafeUrl } from '../utils/media';
 import { SlipPreviewModal } from './SlipPreviewModal';
+import { CustomAmountInput } from './CustomAmountInput';
 
 interface AddTableModalProps {
   isOpen: boolean;
@@ -27,6 +39,8 @@ interface AddTableModalProps {
   existingRecords: SeatRecord[];
   initialCategoryId?: string;
   initialTableNumber?: string;
+  initialTransferDate?: string;
+  concertDefaultPrice?: number;
   onAddRecord: (categoryId: string, record: SeatRecord) => void;
   onAddMultipleRecords?: (categoryId: string, records: SeatRecord[]) => void;
   onClose: () => void;
@@ -97,6 +111,8 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
   existingRecords,
   initialCategoryId,
   initialTableNumber = '',
+  initialTransferDate,
+  concertDefaultPrice,
   onAddRecord,
   onAddMultipleRecords,
   onClose,
@@ -113,6 +129,7 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
   const [phone, setPhone] = useState<string>('');
   const [transferAmountStr, setTransferAmountStr] = useState<string>('');
   const [transferDate, setTransferDate] = useState<string>('');
+  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('transfer');
   const [slipUrl, setSlipUrl] = useState<string>('');
   const [slipUrl2, setSlipUrl2] = useState<string>('');
   const [isPaid, setIsPaid] = useState<boolean>(false);
@@ -125,7 +142,14 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
   const [batchEndStr, setBatchEndStr] = useState<string>('30');
   const [batchPadLength, setBatchPadLength] = useState<number>(2);
   const [batchMarkAsBooked, setBatchMarkAsBooked] = useState<boolean>(false);
+  const [batchTransferDate, setBatchTransferDate] = useState<string>(() =>
+    getTodayThaiDateString()
+  );
+  const [batchPaymentMethod, setBatchPaymentMethod] = useState<PaymentMethod>('transfer');
   const [batchNote, setBatchNote] = useState<string>('');
+
+  const wasOpenRef = useRef<boolean>(false);
+  const lastSuggestedCatIdRef = useRef<string>('');
 
   const selectedCategory = useMemo(
     () =>
@@ -154,13 +178,24 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
     [zoneRecords, selectedCategory.id, selectedCategory.name]
   );
 
-  // Initialize form when modal opens or initial props change
+  // Initialize form ONLY on false -> true open transition (never wipe user input mid-typing!)
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      wasOpenRef.current = false;
+      lastSuggestedCatIdRef.current = '';
+      return;
+    }
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
+
     const targetCatId =
       initialCategoryId && categories.some((c) => c.id === initialCategoryId)
         ? initialCategoryId
         : categories[0]?.id || 'vip';
+    const defaultBookingDate = hasValidTransferDate(initialTransferDate)
+      ? String(initialTransferDate).trim()
+      : getTodayThaiDateString();
+
     setSelectedCategoryId(targetCatId);
     setMode('single');
     setMarkAsBooked(true);
@@ -168,17 +203,24 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
     setFullName('');
     setPhone('');
     setTransferAmountStr('');
-    setTransferDate('');
+    setTransferDate(defaultBookingDate);
+    setBatchTransferDate(defaultBookingDate);
+    setPaymentMethod('transfer');
+    setBatchPaymentMethod('transfer');
     setSlipUrl('');
     setSlipUrl2('');
     setIsPaid(false);
     setNote('');
     setBatchNote('');
-  }, [isOpen, initialCategoryId, categories]);
+  }, [isOpen, initialCategoryId, initialTransferDate, categories]);
 
-  // Update suggested table number & batch defaults when zone changes or modal opens
+  // Update suggested table number & batch defaults on open or when user switches zone
   useEffect(() => {
     if (!isOpen) return;
+    const catKey = `${selectedCategory.id}::${initialTableNumber || ''}`;
+    if (lastSuggestedCatIdRef.current === catKey) return;
+    lastSuggestedCatIdRef.current = catKey;
+
     if (initialTableNumber && initialTableNumber.trim()) {
       setTableNumber(initialTableNumber.trim().toUpperCase());
     } else {
@@ -188,7 +230,7 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
     setBatchStartStr(String(pattern.nextNumber));
     setBatchEndStr(String(pattern.nextNumber + 9));
     setBatchPadLength(pattern.padLength);
-  }, [isOpen, initialTableNumber, pattern]);
+  }, [isOpen, selectedCategory.id, initialTableNumber, pattern]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -201,21 +243,23 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, previewingSlipSlot, onClose]);
 
-  // Check if single tableNumber already exists in the selected zone
+  // Check if single tableNumber already exists in the selected zone (canonicalized: A1 == A01 == โต๊ะ A1)
   const duplicateInZone = useMemo(() => {
     const norm = normalizeTableNo(tableNumber);
     const comp = compactTableNo(tableNumber);
-    if (!norm) return null;
+    const canon = canonicalizeTableKey(tableNumber);
+    if (!norm && !canon) return null;
     return (
       zoneRecords.find(
         (r) =>
           r.normalizedTableNumber === norm ||
-          (comp.length >= 2 && r.compactTableNumber === comp)
+          (comp.length >= 2 && r.compactTableNumber === comp) ||
+          (canon.length >= 1 && canonicalizeTableKey(r.tableNumber) === canon)
       ) || null
     );
   }, [zoneRecords, tableNumber]);
 
-  // Calculate Batch Preview
+  // Calculate Batch Preview with canonical duplicate detection
   const batchPreview = useMemo(() => {
     const parsedStart = Number(batchStartStr);
     const parsedEnd = Number(batchEndStr);
@@ -225,6 +269,9 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
         ? Math.min(start + 199, Math.floor(parsedEnd))
         : start;
     const existingNormSet = new Set(zoneRecords.map((r) => r.normalizedTableNumber));
+    const existingCanonSet = new Set(
+      zoneRecords.map((r) => canonicalizeTableKey(r.tableNumber)).filter(Boolean)
+    );
 
     const toCreate: string[] = [];
     const skippedDuplicates: string[] = [];
@@ -234,8 +281,9 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
         batchPadLength > 1 ? String(num).padStart(batchPadLength, '0') : String(num);
       const candidate = `${batchPrefix.trim()}${numStr}`;
       const norm = normalizeTableNo(candidate);
+      const canon = canonicalizeTableKey(candidate);
       if (!norm) continue;
-      if (existingNormSet.has(norm)) {
+      if (existingNormSet.has(norm) || (canon && existingCanonSet.has(canon))) {
         skippedDuplicates.push(candidate);
       } else {
         toCreate.push(candidate);
@@ -289,13 +337,18 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
 
     const nextRowNumber =
       zoneRecords.reduce((max, r) => Math.max(max, r.rowNumber || 0), 1) + 1;
-    const amountVal = Number(
-      String(transferAmountStr).replace(/[,฿\s]|บาท/gi, '').trim()
-    );
-    const validAmount = Number.isFinite(amountVal) ? Math.max(0, amountVal) : 0;
+    const validAmount = parseTransferAmount(transferAmountStr);
 
     const effectiveFullName = markAsBooked
       ? fullName.trim() || `ผู้จองโต๊ะ ${trimmedNo}`
+      : '';
+    const defaultBookingDate = hasValidTransferDate(initialTransferDate)
+      ? String(initialTransferDate).trim()
+      : getTodayThaiDateString();
+    const effectiveTransferDate = markAsBooked
+      ? hasValidTransferDate(transferDate)
+        ? transferDate.trim()
+        : defaultBookingDate
       : '';
 
     const baseRecord: SeatRecord = {
@@ -311,7 +364,8 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
       phone: markAsBooked ? phone.trim() : '',
       transferAmount: markAsBooked ? validAmount : 0,
       rawTransferAmount: markAsBooked && validAmount > 0 ? String(validAmount) : '',
-      transferDate: markAsBooked ? transferDate.trim() : '',
+      transferDate: effectiveTransferDate,
+      paymentMethod: markAsBooked ? paymentMethod : 'transfer',
       slipUrl: markAsBooked ? sanitizeSafeUrl(slipUrl) : '',
       slipUrl2: markAsBooked ? sanitizeSafeUrl(slipUrl2) : '',
       rawPaidStatus: markAsBooked && isPaid ? 'TRUE' : 'FALSE',
@@ -320,7 +374,10 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
       note: note.trim(),
     };
 
-    const finalRecord = buildUpdatedSeatRecord(baseRecord, {});
+    const finalRecord = buildUpdatedSeatRecord(baseRecord, {
+      isBooked: markAsBooked,
+      paymentMethod: markAsBooked ? paymentMethod : 'transfer',
+    });
     onAddRecord(selectedCategory.id, finalRecord);
     onClose();
   };
@@ -332,6 +389,14 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
     const baseRowNumber =
       zoneRecords.reduce((max, r) => Math.max(max, r.rowNumber || 0), 1) + 1;
     const now = Date.now();
+    const defaultBookingDate = hasValidTransferDate(initialTransferDate)
+      ? String(initialTransferDate).trim()
+      : getTodayThaiDateString();
+    const effectiveBatchDate = batchMarkAsBooked
+      ? hasValidTransferDate(batchTransferDate)
+        ? batchTransferDate.trim()
+        : defaultBookingDate
+      : '';
 
     const createdRecords: SeatRecord[] = batchPreview.toCreate.map(
       (tableNo, idx) => {
@@ -348,14 +413,19 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
           phone: '',
           transferAmount: 0,
           rawTransferAmount: '',
-          transferDate: '',
+          transferDate: effectiveBatchDate,
+          paymentMethod: batchMarkAsBooked ? batchPaymentMethod : 'transfer',
           slipUrl: '',
+          slipUrl2: '',
           rawPaidStatus: 'FALSE',
           isPaid: false,
           isBooked: batchMarkAsBooked,
           note: batchNote.trim(),
         };
-        return buildUpdatedSeatRecord(base, {});
+        return buildUpdatedSeatRecord(base, {
+          isBooked: batchMarkAsBooked,
+          paymentMethod: batchMarkAsBooked ? batchPaymentMethod : 'transfer',
+        });
       }
     );
 
@@ -496,7 +566,16 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                       <button
                         type="button"
-                        onClick={() => setMarkAsBooked(true)}
+                        onClick={() => {
+                          setMarkAsBooked(true);
+                          if (!hasValidTransferDate(transferDate)) {
+                            setTransferDate(
+                              hasValidTransferDate(initialTransferDate)
+                                ? String(initialTransferDate).trim()
+                                : getTodayThaiDateString()
+                            );
+                          }
+                        }}
                         className={`py-2.5 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-2 border-2 transition-all cursor-pointer ${
                           markAsBooked
                             ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
@@ -597,37 +676,113 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
                       />
                     </div>
 
-                    {/* ยอดโอน */}
+                    {/* ช่องทางชำระเงิน */}
                     <div className="space-y-1">
                       <label className="block text-xs font-bold text-slate-700">
-                        ยอดโอน (บาท)
+                        ช่องทางชำระเงิน (เงินโอน / เงินสด)
                       </label>
-                      <input
-                        type="number"
-                        step="any"
-                        min="0"
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPaymentMethod('transfer');
+                            setMarkAsBooked(true);
+                          }}
+                          className={`py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 border-2 transition-colors cursor-pointer ${
+                            paymentMethod === 'transfer'
+                              ? 'bg-blue-600 text-white border-blue-700'
+                              : 'bg-slate-50 text-slate-600 border-slate-300 hover:bg-slate-100'
+                          }`}
+                        >
+                          <Landmark className="w-3.5 h-3.5" />
+                          เงินโอน
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPaymentMethod('cash');
+                            setMarkAsBooked(true);
+                          }}
+                          className={`py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 border-2 transition-colors cursor-pointer ${
+                            paymentMethod === 'cash'
+                              ? 'bg-emerald-600 text-white border-emerald-700'
+                              : 'bg-slate-50 text-slate-600 border-slate-300 hover:bg-slate-100'
+                          }`}
+                        >
+                          <Banknote className="w-3.5 h-3.5" />
+                          เงินสด
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* ยอดเงินชำระแบบกำหนดเองอิสระ */}
+                    <div className="space-y-1 sm:col-span-2">
+                      <label className="block text-xs font-bold text-slate-700">
+                        ยอดเงินชำระ (บาท) — พิมพ์ใส่เองได้ทุกยอด เช่น 10, 20, 50, 100 หรือกดปุ่มบวกเพิ่ม
+                      </label>
+                      <CustomAmountInput
                         value={transferAmountStr}
-                        onChange={(e) => {
-                          setTransferAmountStr(e.target.value);
-                          if (Number(e.target.value) > 0) setMarkAsBooked(true);
+                        onChange={(val) => {
+                          setTransferAmountStr(val);
+                          if (parseTransferAmount(val) > 0) setMarkAsBooked(true);
                         }}
-                        placeholder="เช่น 3500"
-                        className="w-full px-3.5 py-2 text-sm font-mono font-bold bg-slate-50 border-2 border-slate-300 rounded-xl focus:bg-white focus:border-slate-900 focus:outline-none"
+                        defaultPrice={concertDefaultPrice}
+                        compact
                       />
                     </div>
 
                     {/* วันที่โอน */}
                     <div className="space-y-1">
-                      <label className="block text-xs font-bold text-slate-700">
-                        วันที่โอน / เวลาโอน
-                      </label>
-                      <input
-                        type="text"
-                        value={transferDate}
-                        onChange={(e) => setTransferDate(e.target.value)}
-                        placeholder="เช่น 05/11/2569 14:30"
-                        className="w-full px-3.5 py-2 text-sm font-mono bg-slate-50 border-2 border-slate-300 rounded-xl focus:bg-white focus:border-slate-900 focus:outline-none"
-                      />
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="block text-xs font-bold text-slate-700">
+                          วันที่จอง / วันที่โอน
+                        </label>
+                        <div className="flex items-center gap-1.5">
+                          <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-100 text-emerald-800">
+                            ลงวันที่อัตโนมัติ
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setTransferDate(getTodayThaiDateString());
+                              setMarkAsBooked(true);
+                            }}
+                            className="text-[11px] font-bold text-indigo-600 hover:underline cursor-pointer"
+                          >
+                            ใช้วันนี้
+                          </button>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={transferDate}
+                          onChange={(e) => {
+                            setTransferDate(e.target.value);
+                            if (e.target.value.trim()) setMarkAsBooked(true);
+                          }}
+                          placeholder="เช่น 26/11/2569 14:30"
+                          className="flex-1 min-w-0 px-3 py-2 text-sm font-mono bg-slate-50 border-2 border-slate-300 rounded-xl focus:bg-white focus:border-slate-900 focus:outline-none"
+                        />
+                        <label
+                          title="เลือกจากปฏิทิน"
+                          className="relative inline-flex items-center justify-center px-2.5 py-2 bg-slate-100 hover:bg-slate-200 border-2 border-slate-300 rounded-xl cursor-pointer shrink-0"
+                        >
+                          <Calendar className="w-4 h-4 text-slate-700" />
+                          <input
+                            type="date"
+                            value={parseBookingDay(transferDate).isoDate || ''}
+                            onChange={(e) => {
+                              const formatted = isoDateToThaiInputString(e.target.value);
+                              if (formatted) {
+                                setTransferDate(formatted);
+                                setMarkAsBooked(true);
+                              }
+                            }}
+                            className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
+                          />
+                        </label>
+                      </div>
                     </div>
 
                     {/* สถานะชำระเงิน */}
@@ -807,7 +962,16 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
                       </button>
                       <button
                         type="button"
-                        onClick={() => setBatchMarkAsBooked(true)}
+                        onClick={() => {
+                          setBatchMarkAsBooked(true);
+                          if (!hasValidTransferDate(batchTransferDate)) {
+                            setBatchTransferDate(
+                              hasValidTransferDate(initialTransferDate)
+                                ? String(initialTransferDate).trim()
+                                : getTodayThaiDateString()
+                            );
+                          }
+                        }}
                         className={`py-2.5 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-2 border-2 transition-all cursor-pointer ${
                           batchMarkAsBooked
                             ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
@@ -877,6 +1041,98 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
                         <option value={3}>เติม 0 สามหลัก (001, 002)</option>
                         <option value={1}>ไม่เติม 0 (1, 2, 3)</option>
                       </select>
+                    </div>
+                  </div>
+
+                  {/* Batch Date & Payment Method (when creating booked tables) & Note */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                    {batchMarkAsBooked && (
+                      <>
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between">
+                            <label className="block text-xs font-bold text-slate-700">
+                              วันที่จอง / ชำระ สำหรับทุกโต๊ะที่สร้าง
+                            </label>
+                            <button
+                              type="button"
+                              onClick={() => setBatchTransferDate(getTodayThaiDateString())}
+                              className="text-[11px] font-bold text-indigo-600 hover:underline cursor-pointer"
+                            >
+                              ใช้วันนี้
+                            </button>
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="text"
+                              value={batchTransferDate}
+                              onChange={(e) => setBatchTransferDate(e.target.value)}
+                              placeholder="เช่น 26/11/2569"
+                              className="flex-1 min-w-0 px-3 py-2 text-xs font-mono bg-slate-50 border-2 border-slate-300 rounded-xl focus:bg-white focus:border-slate-900 focus:outline-none"
+                            />
+                            <label
+                              title="เลือกจากปฏิทิน"
+                              className="relative inline-flex items-center justify-center px-2.5 py-2 bg-slate-100 hover:bg-slate-200 border-2 border-slate-300 rounded-xl cursor-pointer shrink-0"
+                            >
+                              <Calendar className="w-4 h-4 text-slate-700" />
+                              <input
+                                type="date"
+                                value={parseBookingDay(batchTransferDate).isoDate || ''}
+                                onChange={(e) => {
+                                  const formatted = isoDateToThaiInputString(e.target.value);
+                                  if (formatted) setBatchTransferDate(formatted);
+                                }}
+                                className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
+                              />
+                            </label>
+                          </div>
+                        </div>
+
+                        <div className="space-y-1">
+                          <label className="block text-xs font-bold text-slate-700">
+                            ช่องทางชำระเงินเริ่มต้น
+                          </label>
+                          <div className="grid grid-cols-2 gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setBatchPaymentMethod('transfer')}
+                              className={`py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 border-2 transition-colors cursor-pointer ${
+                                batchPaymentMethod === 'transfer'
+                                  ? 'bg-blue-600 text-white border-blue-700'
+                                  : 'bg-slate-50 text-slate-600 border-slate-300 hover:bg-slate-100'
+                              }`}
+                            >
+                              <Landmark className="w-3.5 h-3.5" />
+                              เงินโอน
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setBatchPaymentMethod('cash')}
+                              className={`py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 border-2 transition-colors cursor-pointer ${
+                                batchPaymentMethod === 'cash'
+                                  ? 'bg-emerald-600 text-white border-emerald-700'
+                                  : 'bg-slate-50 text-slate-600 border-slate-300 hover:bg-slate-100'
+                              }`}
+                            >
+                              <Banknote className="w-3.5 h-3.5" />
+                              เงินสด
+                            </button>
+                          </div>
+                        </div>
+                      </>
+                    )}
+
+                    <div className="space-y-1 sm:col-span-2">
+                      <label className="block text-xs font-bold text-slate-700 flex items-center gap-1.5">
+                        <StickyNote className="w-3.5 h-3.5 text-amber-600" />
+                        หมายเหตุสำหรับโต๊ะกลุ่มนี้ (ถ้ามี)
+                      </label>
+                      <input
+                        type="text"
+                        value={batchNote}
+                        onChange={(e) => setBatchNote(e.target.value)}
+                        placeholder="เช่น โซนพิเศษเพิ่มเติม, โต๊ะคณะผู้จัดงาน..."
+                        className="w-full px-3 py-2 text-xs bg-amber-50/40 border-2 border-slate-300 rounded-xl focus:bg-white focus:border-slate-900 focus:outline-none"
+                      />
                     </div>
                   </div>
 

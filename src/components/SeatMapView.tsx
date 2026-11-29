@@ -12,13 +12,21 @@ import {
   Ticket,
   StickyNote,
   ArrowRightLeft,
+  Banknote,
+  Landmark,
 } from 'lucide-react';
 import { CategoryConfig, SeatRecord } from '../types/booking';
-import { buildUpdatedSeatRecord } from '../utils/excelTemplate';
+import { buildUpdatedSeatRecord, parsePaymentMethod } from '../utils/excelTemplate';
 import { formatNowCheckInTimestamp } from './BookingCard';
 import { formatPercent } from './DashboardView';
 import { SeatDetailModal } from './SeatDetailModal';
 import { AddTableModal } from './AddTableModal';
+import {
+  getTodayThaiDateString,
+  hasValidTransferDate,
+  isActiveBookedSeat,
+  matchesSeatSearchQuery,
+} from '../utils/dateAndTable';
 
 interface SeatMapViewProps {
   records: SeatRecord[];
@@ -29,6 +37,7 @@ interface SeatMapViewProps {
   onAddRecord?: (categoryId: string, record: SeatRecord) => void;
   onAddMultipleRecords?: (categoryId: string, records: SeatRecord[]) => void;
   onRequestMoveTable?: (record?: SeatRecord) => void;
+  concertDefaultPrice?: number;
 }
 
 type StatusFilter =
@@ -52,6 +61,7 @@ export const SeatMapView: React.FC<SeatMapViewProps> = ({
   onAddRecord,
   onAddMultipleRecords,
   onRequestMoveTable,
+  concertDefaultPrice,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>(initialCategoryFilter);
@@ -112,6 +122,9 @@ export const SeatMapView: React.FC<SeatMapViewProps> = ({
     const updated = buildUpdatedSeatRecord(seat, {
       isCheckedIn: nextCheckedIn,
       checkedInAt: nextCheckedIn ? seat.checkedInAt || formatNowCheckInTimestamp() : '',
+      ...(nextCheckedIn && !hasValidTransferDate(seat.transferDate)
+        ? { transferDate: getTodayThaiDateString() }
+        : {}),
     });
     onUpdateRecord(updated);
   };
@@ -125,27 +138,28 @@ export const SeatMapView: React.FC<SeatMapViewProps> = ({
       ticketCollectedAt: nextCollected
         ? seat.ticketCollectedAt || formatNowCheckInTimestamp()
         : '',
+      ...(nextCollected && !hasValidTransferDate(seat.transferDate)
+        ? { transferDate: getTodayThaiDateString() }
+        : {}),
     });
     onUpdateRecord(updated);
   };
 
   const filterAndSortRecords = (catRecords: SeatRecord[]) => {
-    const q = searchQuery.trim().replace(/\s+/g, '').toUpperCase();
+    const hasQuery = Boolean(searchQuery.trim());
 
     const filtered = catRecords.filter((r) => {
-      if (q) {
-        const matchTable = r.normalizedTableNumber.includes(q) || r.compactTableNumber.includes(q);
-        const matchName = r.fullName.toUpperCase().includes(q);
-        const matchNote = (r.note || '').toUpperCase().includes(q);
-        if (!matchTable && !matchName && !matchNote) return false;
+      if (hasQuery && !matchesSeatSearchQuery(r, searchQuery)) {
+        return false;
       }
 
+      const activeBooked = isActiveBookedSeat(r);
       if (statusFilter === 'ticketcollected' && !r.isTicketCollected) return false;
       if (statusFilter === 'unticketed' && r.isTicketCollected) return false;
       if (statusFilter === 'checkedin' && !r.isCheckedIn) return false;
       if (statusFilter === 'uncheckedin' && r.isCheckedIn) return false;
-      if (statusFilter === 'booked' && !r.isBooked) return false;
-      if (statusFilter === 'unbooked' && r.isBooked) return false;
+      if (statusFilter === 'booked' && !activeBooked) return false;
+      if (statusFilter === 'unbooked' && activeBooked) return false;
       if (statusFilter === 'paid' && !r.isPaid) return false;
       if (statusFilter === 'unpaid' && r.isPaid) return false;
 
@@ -588,14 +602,21 @@ export const SeatMapView: React.FC<SeatMapViewProps> = ({
                             </div>
                           )}
 
-                          {/* Bottom row: Booking Status & Category Pill */}
-                          <div className="w-full pt-1.5 border-t border-slate-100 flex items-center justify-between text-[11px] text-slate-500">
-                            <span className="inline-flex items-center gap-1 font-medium">
+                          {/* Bottom row: Booking Status + Payment Method Pill & Category */}
+                          <div className="w-full pt-1.5 border-t border-slate-100 flex items-center justify-between gap-1 text-[11px] text-slate-500">
+                            <span className="inline-flex items-center gap-1 font-medium min-w-0">
                               {seat.isBooked ? (
-                                <>
-                                  <UserCheck className="w-3 h-3 text-slate-700" />
-                                  <span className="text-slate-700">จองแล้ว</span>
-                                </>
+                                parsePaymentMethod(seat.paymentMethod) === 'cash' ? (
+                                  <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-600 text-white">
+                                    <Banknote className="w-2.5 h-2.5" />
+                                    เงินสด
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-bold bg-blue-600 text-white">
+                                    <Landmark className="w-2.5 h-2.5" />
+                                    เงินโอน
+                                  </span>
+                                )
                               ) : (
                                 <>
                                   <UserX className="w-3 h-3 text-slate-400" />
@@ -604,7 +625,7 @@ export const SeatMapView: React.FC<SeatMapViewProps> = ({
                               )}
                             </span>
                             <span
-                              className="font-semibold"
+                              className="font-semibold shrink-0"
                               style={{ color: cat.colorHex }}
                             >
                               {cat.name}
@@ -649,6 +670,7 @@ export const SeatMapView: React.FC<SeatMapViewProps> = ({
         record={activeSeat}
         categoryColor={activeSeat ? categoryColorMap[activeSeat.categoryId] || '#2563EB' : '#2563EB'}
         categoryColorMap={categoryColorMap}
+        concertDefaultPrice={concertDefaultPrice}
         onUpdateRecord={onUpdateRecord}
         onDeleteRecord={onDeleteRecord}
         onRequestMoveTable={
@@ -664,6 +686,7 @@ export const SeatMapView: React.FC<SeatMapViewProps> = ({
           categories={categories}
           existingRecords={records}
           initialCategoryId={addModalCategoryId}
+          concertDefaultPrice={concertDefaultPrice}
           onAddRecord={onAddRecord}
           onAddMultipleRecords={onAddMultipleRecords}
           onClose={() => setIsAddModalOpen(false)}

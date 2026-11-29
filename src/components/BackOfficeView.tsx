@@ -28,6 +28,8 @@ import {
   AlertCircle,
   ArrowRightLeft,
   CalendarDays,
+  Banknote,
+  Landmark,
 } from 'lucide-react';
 import {
   CategoryConfig,
@@ -39,6 +41,7 @@ import {
   EXPENSE_CATEGORY_OPTIONS,
   getExpenseCategoryLabel,
   buildUpdatedSeatRecord,
+  parsePaymentMethod,
 } from '../utils/excelTemplate';
 import { compressImageFileToDataUrl, sanitizeSafeUrl } from '../utils/media';
 import { DriveConnectionState, DriveUploadedFile } from '../services/googleDriveGis';
@@ -48,6 +51,14 @@ import { SeatDetailModal } from './SeatDetailModal';
 import { SlipPreviewModal, SlipPreviewData } from './SlipPreviewModal';
 import { AddTableModal } from './AddTableModal';
 import { DailyBookingStatusSection } from './DailyBookingStatusSection';
+import { CustomAmountInput } from './CustomAmountInput';
+import {
+  ensureTodayBookingDate,
+  getTodayThaiDateString,
+  hasValidTransferDate,
+  isActiveBookedSeat,
+  matchesSeatSearchQuery,
+} from '../utils/dateAndTable';
 
 interface BackOfficeViewProps {
   records: SeatRecord[];
@@ -73,6 +84,7 @@ interface BackOfficeViewProps {
   onDisconnectGoogleDrive: () => void;
   onQuickSaveToDrive: (format: 'xlsx' | 'json') => void;
   onLoadFromDrive: () => void;
+  concertDefaultPrice?: number;
 }
 
 type ActiveSlipTarget =
@@ -105,6 +117,7 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
   onDisconnectGoogleDrive,
   onQuickSaveToDrive,
   onLoadFromDrive,
+  concertDefaultPrice,
 }) => {
   const [subTab, setSubTab] = useState<'expenses' | 'bookings' | 'daily'>('expenses');
 
@@ -127,10 +140,20 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
   // Table Manager State
   const [tableFilterCat, setTableFilterCat] = useState<string>('all');
   const [tableCheckInFilter, setTableCheckInFilter] = useState<
-    'all' | 'ticketcollected' | 'unticketed' | 'checkedin' | 'uncheckedin'
+    | 'all'
+    | 'booked'
+    | 'unbooked'
+    | 'paid'
+    | 'unpaid'
+    | 'ticketcollected'
+    | 'unticketed'
+    | 'checkedin'
+    | 'uncheckedin'
   >('all');
+  const [tablePaymentFilter, setTablePaymentFilter] = useState<'all' | 'transfer' | 'cash'>('all');
   const [tableSearch, setTableSearch] = useState('');
   const [isAddingTable, setIsAddingTable] = useState(false);
+  const [addTablePrefillDate, setAddTablePrefillDate] = useState<string | undefined>(undefined);
 
   // Popup Edit & Live Slip Preview State
   const [activeEditSeatId, setActiveEditSeatId] = useState<string | null>(null);
@@ -220,20 +243,28 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
       subtitle: seat.fullName
         ? `ผู้จอง: ${seat.fullName}${seat.phone ? ` (${seat.phone})` : ''}`
         : `แผ่นงาน ${seat.sheetName} · แถวที่ ${seat.rowNumber}`,
-      badgeText: `โซน ${seat.categoryName} · สลิป ${activeSlipTarget.slot}`,
+      badgeText: `โซน ${seat.categoryName} · ${parsePaymentMethod(seat.paymentMethod) === 'cash' ? 'เงินสด' : 'เงินโอน'} · สลิป ${activeSlipTarget.slot}`,
       accentColor: zoneColor,
       amountText: formatBaht(seat.transferAmount, seat.rawTransferAmount),
       dateText: seat.transferDate || '-',
       isPaid: seat.isPaid,
       onTogglePaid: () => {
-        onUpdateRecord(buildUpdatedSeatRecord(seat, { isPaid: !seat.isPaid }));
+        const nextPaid = !seat.isPaid;
+        onUpdateRecord(
+          buildUpdatedSeatRecord(seat, {
+            isPaid: nextPaid,
+            ...(nextPaid && !hasValidTransferDate(seat.transferDate)
+              ? { transferDate: getTodayThaiDateString() }
+              : {}),
+          })
+        );
       },
       onReplaceSlipUrl: (newUrl) => {
         onUpdateRecord(
-          buildUpdatedSeatRecord(
-            seat,
-            activeSlipTarget.slot === 1 ? { slipUrl: newUrl } : { slipUrl2: newUrl }
-          )
+          buildUpdatedSeatRecord(seat, {
+            ...(activeSlipTarget.slot === 1 ? { slipUrl: newUrl } : { slipUrl2: newUrl }),
+            ...(newUrl ? { transferDate: ensureTodayBookingDate(seat.transferDate) } : {}),
+          })
         );
       },
     };
@@ -251,7 +282,7 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
     onUpdateExpense,
   ]);
 
-  // Financial Calculations
+  // Financial Calculations (with Cash vs Bank Transfer breakdown)
   const financialStats = useMemo(() => {
     const paidIncome = records
       .filter((r) => r.isPaid)
@@ -260,9 +291,28 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
       .filter((r) => !r.isPaid)
       .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
     const totalIncome = paidIncome + unpaidIncome;
+
+    const cashTotalIncome = records
+      .filter((r) => parsePaymentMethod(r.paymentMethod) === 'cash')
+      .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
+    const cashPaidIncome = records
+      .filter((r) => r.isPaid && parsePaymentMethod(r.paymentMethod) === 'cash')
+      .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
+    const transferTotalIncome = records
+      .filter((r) => parsePaymentMethod(r.paymentMethod) === 'transfer')
+      .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
+    const transferPaidIncome = records
+      .filter((r) => r.isPaid && parsePaymentMethod(r.paymentMethod) === 'transfer')
+      .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
+    const cashCount = records.filter(
+      (r) => isActiveBookedSeat(r) && parsePaymentMethod(r.paymentMethod) === 'cash'
+    ).length;
+    const transferCount = records.filter(
+      (r) => isActiveBookedSeat(r) && parsePaymentMethod(r.paymentMethod) === 'transfer'
+    ).length;
+
     const totalExpense = expenses.reduce((sum, e) => sum + (e.amount || 0), 0);
     const netProfit = paidIncome - totalExpense;
-    const projectedNetProfit = totalIncome - totalExpense;
 
     const byExpenseCategory = EXPENSE_CATEGORY_OPTIONS.map((opt) => {
       const items = expenses.filter((e) => e.category === opt.id);
@@ -278,9 +328,14 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
       paidIncome,
       unpaidIncome,
       totalIncome,
+      cashTotalIncome,
+      cashPaidIncome,
+      transferTotalIncome,
+      transferPaidIncome,
+      cashCount,
+      transferCount,
       totalExpense,
       netProfit,
-      projectedNetProfit,
       byExpenseCategory,
     };
   }, [records, expenses]);
@@ -302,26 +357,29 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
 
   // Filtered Tables
   const filteredTables = useMemo(() => {
-    const q = tableSearch.trim().toUpperCase();
+    const hasSearch = Boolean(tableSearch.trim());
     return records.filter((r) => {
       if (tableFilterCat !== 'all' && r.categoryId !== tableFilterCat) return false;
+      const activeBooked = isActiveBookedSeat(r);
+      if (tableCheckInFilter === 'booked' && !activeBooked) return false;
+      if (tableCheckInFilter === 'unbooked' && activeBooked) return false;
+      if (tableCheckInFilter === 'paid' && !r.isPaid) return false;
+      if (tableCheckInFilter === 'unpaid' && r.isPaid) return false;
       if (tableCheckInFilter === 'ticketcollected' && !r.isTicketCollected)
         return false;
       if (tableCheckInFilter === 'unticketed' && r.isTicketCollected) return false;
       if (tableCheckInFilter === 'checkedin' && !r.isCheckedIn) return false;
       if (tableCheckInFilter === 'uncheckedin' && r.isCheckedIn) return false;
-      if (q) {
-        const matchTable =
-          r.normalizedTableNumber.includes(q.replace(/\s+/g, '')) ||
-          r.compactTableNumber.includes(q.replace(/[\s\-_]+/g, ''));
-        const matchName = r.fullName.toUpperCase().includes(q);
-        const matchPhone = r.phone.toUpperCase().includes(q);
-        const matchNote = (r.note || '').toUpperCase().includes(q);
-        if (!matchTable && !matchName && !matchPhone && !matchNote) return false;
+      if (tablePaymentFilter !== 'all') {
+        if (!activeBooked) return false;
+        if (parsePaymentMethod(r.paymentMethod) !== tablePaymentFilter) return false;
+      }
+      if (hasSearch && !matchesSeatSearchQuery(r, tableSearch)) {
+        return false;
       }
       return true;
     });
-  }, [records, tableFilterCat, tableCheckInFilter, tableSearch]);
+  }, [records, tableFilterCat, tableCheckInFilter, tablePaymentFilter, tableSearch]);
 
   const resetExpenseForm = () => {
     setEditingExpenseId(null);
@@ -668,11 +726,67 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
               {formatBaht(Math.abs(financialStats.netProfit))}
             </p>
             <p className="text-xs text-white/75 font-mono tabular-nums">
-              คิดเป็น {formatPercent(Math.abs(financialStats.netProfit), financialStats.paidIncome)} ของรายรับชำระแล้ว · เก็บครบจะคงเหลือ {formatBaht(financialStats.projectedNetProfit)}
+              คิดเป็น {formatPercent(Math.abs(financialStats.netProfit), financialStats.paidIncome)} ของรายรับชำระแล้ว
             </p>
           </div>
           <div className="p-3 rounded-xl bg-white/15 text-white border-2 border-white/25 shrink-0">
             <Wallet className="w-6 h-6" />
+          </div>
+        </div>
+      </section>
+
+      {/* Cash vs Bank Transfer Breakdown Strip */}
+      <section className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div className="bg-blue-50/75 border-2 border-blue-300 rounded-2xl p-4 flex items-center justify-between gap-3">
+          <div className="space-y-0.5 min-w-0">
+            <p className="text-xs font-extrabold text-blue-950 flex items-center gap-1.5">
+              <Landmark className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+              ยอดเงินโอน (Bank Transfer)
+            </p>
+            <p className="text-xl sm:text-2xl font-extrabold font-mono tabular-nums text-blue-800">
+              {formatBaht(financialStats.transferTotalIncome)}
+            </p>
+            <p className="text-xs text-blue-800/80 font-mono tabular-nums">
+              {financialStats.transferCount} โต๊ะ · ชำระแล้ว {formatBaht(financialStats.transferPaidIncome)} ({formatPercent(financialStats.transferTotalIncome, financialStats.totalIncome)})
+            </p>
+          </div>
+          <div className="p-2.5 rounded-xl bg-white text-blue-600 border border-blue-200 shrink-0">
+            <Landmark className="w-5 h-5" />
+          </div>
+        </div>
+
+        <div className="bg-emerald-50/75 border-2 border-emerald-300 rounded-2xl p-4 flex items-center justify-between gap-3">
+          <div className="space-y-0.5 min-w-0">
+            <p className="text-xs font-extrabold text-emerald-950 flex items-center gap-1.5">
+              <Banknote className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+              ยอดเงินสด (Cash)
+            </p>
+            <p className="text-xl sm:text-2xl font-extrabold font-mono tabular-nums text-emerald-800">
+              {formatBaht(financialStats.cashTotalIncome)}
+            </p>
+            <p className="text-xs text-emerald-800/80 font-mono tabular-nums">
+              {financialStats.cashCount} โต๊ะ · ชำระแล้ว {formatBaht(financialStats.cashPaidIncome)} ({formatPercent(financialStats.cashTotalIncome, financialStats.totalIncome)})
+            </p>
+          </div>
+          <div className="p-2.5 rounded-xl bg-white text-emerald-600 border border-emerald-200 shrink-0">
+            <Banknote className="w-5 h-5" />
+          </div>
+        </div>
+
+        <div className="bg-slate-900 text-white border-2 border-slate-700 rounded-2xl p-4 flex items-center justify-between gap-3">
+          <div className="space-y-0.5 min-w-0">
+            <p className="text-xs font-extrabold text-slate-200">
+              ยอดรวมค่าโต๊ะทั้งหมด (โอน + สด)
+            </p>
+            <p className="text-xl sm:text-2xl font-extrabold font-mono tabular-nums text-white">
+              {formatBaht(financialStats.totalIncome)}
+            </p>
+            <p className="text-xs text-slate-300 font-mono tabular-nums">
+              โอน {formatBaht(financialStats.transferTotalIncome)} + สด {formatBaht(financialStats.cashTotalIncome)}
+            </p>
+          </div>
+          <div className="p-2.5 rounded-xl bg-white/10 text-amber-300 border border-white/20 shrink-0">
+            <Banknote className="w-5 h-5" />
           </div>
         </div>
       </section>
@@ -713,7 +827,7 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
           }`}
         >
           <CalendarDays className="w-4 h-4" />
-          สถานะการจองบัตรรายวัน ({records.filter((r) => r.isBooked).length} โต๊ะ)
+          สถานะการจองบัตรรายวัน ({records.filter((r) => isActiveBookedSeat(r)).length} โต๊ะ)
         </button>
       </div>
 
@@ -777,17 +891,13 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
 
                 <div className="space-y-1">
                   <label className="block text-xs font-bold text-slate-700">
-                    จำนวนเงิน (บาท) *
+                    จำนวนเงิน (บาท) * — พิมพ์ยอดเองได้เลย
                   </label>
-                  <input
-                    type="number"
-                    step="any"
-                    min="0"
-                    required
+                  <CustomAmountInput
                     value={expAmountStr}
-                    onChange={(e) => setExpAmountStr(e.target.value)}
-                    placeholder="เช่น 15000"
-                    className="w-full px-3.5 py-2.5 text-sm font-mono font-bold bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:border-slate-900 focus:outline-none"
+                    onChange={setExpAmountStr}
+                    placeholder="เช่น 10, 20, 50, 100, 15000"
+                    compact
                   />
                 </div>
               </div>
@@ -1083,7 +1193,7 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
                 );
               })}
 
-              {/* Ticket & Check-In Filter Switcher */}
+              {/* Booking, Payment, Ticket & Check-In Filter Switcher */}
               <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-xl ml-1">
                 <button
                   type="button"
@@ -1095,6 +1205,50 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
                   }`}
                 >
                   ทั้งหมด (100%)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTableCheckInFilter('booked')}
+                  className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                    tableCheckInFilter === 'booked'
+                      ? 'bg-slate-900 text-white shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  จองแล้ว ({records.filter((r) => isActiveBookedSeat(r)).length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTableCheckInFilter('unbooked')}
+                  className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                    tableCheckInFilter === 'unbooked'
+                      ? 'bg-white text-slate-900 shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  ว่าง ({records.filter((r) => !isActiveBookedSeat(r)).length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTableCheckInFilter('paid')}
+                  className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                    tableCheckInFilter === 'paid'
+                      ? 'bg-emerald-600 text-white shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  ชำระแล้ว ({records.filter((r) => r.isPaid).length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTableCheckInFilter('unpaid')}
+                  className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                    tableCheckInFilter === 'unpaid'
+                      ? 'bg-rose-600 text-white shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  ยังไม่ชำระ ({records.filter((r) => !r.isPaid).length})
                 </button>
                 <button
                   type="button"
@@ -1158,6 +1312,45 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
                   รอเช็คอิน ({records.filter((r) => !r.isCheckedIn).length})
                 </button>
               </div>
+
+              {/* Payment Method Filter Switcher (Bank Transfer vs Cash) */}
+              <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-xl">
+                <button
+                  type="button"
+                  onClick={() => setTablePaymentFilter('all')}
+                  className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                    tablePaymentFilter === 'all'
+                      ? 'bg-white text-slate-900 shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  ทุกช่องทาง
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTablePaymentFilter('transfer')}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                    tablePaymentFilter === 'transfer'
+                      ? 'bg-blue-600 text-white shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Landmark className="w-3.5 h-3.5" />
+                  เงินโอน ({financialStats.transferCount})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTablePaymentFilter('cash')}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                    tablePaymentFilter === 'cash'
+                      ? 'bg-emerald-600 text-white shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Banknote className="w-3.5 h-3.5" />
+                  เงินสด ({financialStats.cashCount})
+                </button>
+              </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5">
@@ -1185,7 +1378,10 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
 
               <button
                 type="button"
-                onClick={() => setIsAddingTable(true)}
+                onClick={() => {
+                  setAddTablePrefillDate(undefined);
+                  setIsAddingTable(true);
+                }}
                 className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-slate-900 hover:bg-slate-800 rounded-xl cursor-pointer shadow-2xs"
               >
                 <Plus className="w-4 h-4" />
@@ -1203,8 +1399,9 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
                   <th className="py-3 px-3">เลขโต๊ะ</th>
                   <th className="py-3 px-3">ชื่อ-นามสกุล ผู้จอง</th>
                   <th className="py-3 px-3">เบอร์โทร</th>
-                  <th className="py-3 px-3">ยอดโอน</th>
-                  <th className="py-3 px-3">วันที่โอน</th>
+                  <th className="py-3 px-3">ยอดชำระ</th>
+                  <th className="py-3 px-3">ช่องทางชำระ (คลิกสลับได้)</th>
+                  <th className="py-3 px-3">วันที่โอน/จอง</th>
                   <th className="py-3 px-3">สลิปโอนเงิน</th>
                   <th className="py-3 px-3">สถานะชำระเงิน (คลิกสลับได้)</th>
                   <th className="py-3 px-3">สถานะรับบัตร (คลิกสลับได้)</th>
@@ -1248,6 +1445,44 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
                       </td>
                       <td className="py-3 px-3 font-mono font-bold text-slate-900 whitespace-nowrap">
                         {formatBaht(seat.transferAmount, seat.rawTransferAmount)}
+                      </td>
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        {isActiveBookedSeat(seat) || seat.transferAmount > 0 ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const nextMethod =
+                                parsePaymentMethod(seat.paymentMethod) === 'cash'
+                                  ? 'transfer'
+                                  : 'cash';
+                              onUpdateRecord(
+                                buildUpdatedSeatRecord(seat, {
+                                  paymentMethod: nextMethod,
+                                })
+                              );
+                            }}
+                            title="คลิกเพื่อสลับระหว่าง เงินโอน / เงินสด"
+                            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold text-white cursor-pointer transition-opacity hover:opacity-90 ${
+                              parsePaymentMethod(seat.paymentMethod) === 'cash'
+                                ? 'bg-emerald-600'
+                                : 'bg-blue-600'
+                            }`}
+                          >
+                            {parsePaymentMethod(seat.paymentMethod) === 'cash' ? (
+                              <>
+                                <Banknote className="w-3.5 h-3.5" />
+                                เงินสด
+                              </>
+                            ) : (
+                              <>
+                                <Landmark className="w-3.5 h-3.5" />
+                                เงินโอน
+                              </>
+                            )}
+                          </button>
+                        ) : (
+                          <span className="text-xs text-slate-400">-</span>
+                        )}
                       </td>
                       <td className="py-3 px-3 font-mono text-slate-600 whitespace-nowrap">
                         {seat.transferDate || '-'}
@@ -1295,11 +1530,17 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
                       <td className="py-3 px-3 whitespace-nowrap">
                         <button
                           type="button"
-                          onClick={() =>
+                          onClick={() => {
+                            const nextPaid = !seat.isPaid;
                             onUpdateRecord(
-                              buildUpdatedSeatRecord(seat, { isPaid: !seat.isPaid })
-                            )
-                          }
+                              buildUpdatedSeatRecord(seat, {
+                                isPaid: nextPaid,
+                                ...(nextPaid && !hasValidTransferDate(seat.transferDate)
+                                  ? { transferDate: getTodayThaiDateString() }
+                                  : {}),
+                              })
+                            );
+                          }}
                           className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-bold text-white cursor-pointer transition-opacity hover:opacity-90 ${
                             seat.isPaid ? 'bg-emerald-600' : 'bg-red-600'
                           }`}
@@ -1329,6 +1570,9 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
                                   ticketCollectedAt: nextCollected
                                     ? seat.ticketCollectedAt || formatNowCheckInTimestamp()
                                     : '',
+                                  ...(nextCollected && !hasValidTransferDate(seat.transferDate)
+                                    ? { transferDate: getTodayThaiDateString() }
+                                    : {}),
                                 })
                               );
                             }}
@@ -1360,6 +1604,9 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
                                   checkedInAt: nextCheckedIn
                                     ? seat.checkedInAt || formatNowCheckInTimestamp()
                                     : '',
+                                  ...(nextCheckedIn && !hasValidTransferDate(seat.transferDate)
+                                    ? { transferDate: getTodayThaiDateString() }
+                                    : {}),
                                 })
                               );
                             }}
@@ -1411,10 +1658,13 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
                                     phone: '',
                                     transferAmount: 0,
                                     rawTransferAmount: '',
+                                    paymentMethod: 'transfer',
                                     transferDate: '',
                                     slipUrl: '',
                                     slipUrl2: '',
+                                    rawPaidStatus: 'FALSE',
                                     isPaid: false,
+                                    isBooked: false,
                                     isCheckedIn: false,
                                     checkedInAt: '',
                                     isTicketCollected: false,
@@ -1466,7 +1716,11 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
           records={records}
           categories={categories}
           onSelectSeat={(seat) => setActiveEditSeatId(seat.id)}
-          onRequestAddTable={() => setIsAddingTable(true)}
+          onUpdateRecord={onUpdateRecord}
+          onRequestAddTable={(prefillDate) => {
+            setAddTablePrefillDate(prefillDate);
+            setIsAddingTable(true);
+          }}
         />
       )}
 
@@ -1479,6 +1733,7 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
             : '#2563EB'
         }
         categoryColorMap={categoryColorMap}
+        concertDefaultPrice={concertDefaultPrice}
         onUpdateRecord={onUpdateRecord}
         onDeleteRecord={onDeleteRecord}
         onRequestMoveTable={
@@ -1502,9 +1757,14 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
         initialCategoryId={
           tableFilterCat !== 'all' ? tableFilterCat : categories[0]?.id
         }
+        initialTransferDate={addTablePrefillDate}
+        concertDefaultPrice={concertDefaultPrice}
         onAddRecord={onAddRecord}
         onAddMultipleRecords={onAddMultipleRecords}
-        onClose={() => setIsAddingTable(false)}
+        onClose={() => {
+          setIsAddingTable(false);
+          setAddTablePrefillDate(undefined);
+        }}
       />
     </div>
   );

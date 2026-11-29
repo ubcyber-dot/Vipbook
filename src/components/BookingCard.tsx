@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Phone,
   User,
@@ -20,18 +20,34 @@ import {
   StickyNote,
   Plus,
   ArrowRightLeft,
+  Banknote,
+  Landmark,
 } from 'lucide-react';
-import { SeatRecord } from '../types/booking';
-import { buildUpdatedSeatRecord } from '../utils/excelTemplate';
+import { PaymentMethod, SeatRecord } from '../types/booking';
+import {
+  buildUpdatedSeatRecord,
+  getPaymentMethodLabel,
+  parsePaymentMethod,
+  parseTransferAmount,
+} from '../utils/excelTemplate';
+import {
+  ensureTodayBookingDate,
+  getTodayThaiDateString,
+  hasValidTransferDate,
+  isoDateToThaiInputString,
+  parseBookingDay,
+} from '../utils/dateAndTable';
 import { compressImageFileToDataUrl, sanitizeSafeUrl } from '../utils/media';
 import {
   SlipPreviewModal,
   resolveSlipImageCandidates,
 } from './SlipPreviewModal';
+import { CustomAmountInput } from './CustomAmountInput';
 
 interface BookingCardProps {
   record: SeatRecord;
   categoryColor: string;
+  concertDefaultPrice?: number;
   onUpdateRecord?: (updated: SeatRecord) => void;
   onDeleteRecord?: (recordId: string) => void;
   onRequestMoveTable?: (record: SeatRecord) => void;
@@ -69,6 +85,7 @@ export function formatNowCheckInTimestamp(): string {
 export const BookingCard: React.FC<BookingCardProps> = ({
   record,
   categoryColor,
+  concertDefaultPrice,
   onUpdateRecord,
   onDeleteRecord,
   onRequestMoveTable,
@@ -83,6 +100,9 @@ export const BookingCard: React.FC<BookingCardProps> = ({
     record.transferAmount > 0 ? String(record.transferAmount) : record.rawTransferAmount || ''
   );
   const [transferDate, setTransferDate] = useState(record.transferDate);
+  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>(
+    parsePaymentMethod(record.paymentMethod)
+  );
   const [slipUrl, setSlipUrl] = useState(record.slipUrl);
   const [slipUrl2, setSlipUrl2] = useState(record.slipUrl2 || '');
   const [isPaid, setIsPaid] = useState(record.isPaid);
@@ -104,8 +124,29 @@ export const BookingCard: React.FC<BookingCardProps> = ({
   const [activeSlipSlot, setActiveSlipSlot] = useState<1 | 2 | null>(null);
   const [thumbFailed, setThumbFailed] = useState(false);
   const [thumb2Failed, setThumb2Failed] = useState(false);
+  const [dateAutoFilled, setDateAutoFilled] = useState(false);
+  const lastRecordIdRef = useRef<string>(record.id);
+
+  // Helper to automatically stamp today's date when booking info is entered on an undated seat
+  const autoStampDateIfBlank = (currentDate: string) => {
+    if (!hasValidTransferDate(currentDate)) {
+      setTransferDate(getTodayThaiDateString());
+      setDateAutoFilled(true);
+    }
+  };
 
   useEffect(() => {
+    const recordChanged = lastRecordIdRef.current !== record.id;
+    if (recordChanged) {
+      lastRecordIdRef.current = record.id;
+      setIsEditing(defaultEditing);
+    }
+
+    // Do not clobber unsaved user drafts while actively editing the same record
+    if (!recordChanged && isEditing) {
+      return;
+    }
+
     setTableNumber(record.tableNumber);
     setFullName(record.fullName);
     setPhone(record.phone);
@@ -113,6 +154,8 @@ export const BookingCard: React.FC<BookingCardProps> = ({
       record.transferAmount > 0 ? String(record.transferAmount) : record.rawTransferAmount || ''
     );
     setTransferDate(record.transferDate);
+    setPaymentMethod(parsePaymentMethod(record.paymentMethod));
+    setDateAutoFilled(false);
     setSlipUrl(record.slipUrl);
     setSlipUrl2(record.slipUrl2 || '');
     setIsPaid(record.isPaid);
@@ -126,7 +169,7 @@ export const BookingCard: React.FC<BookingCardProps> = ({
     setConfirmDelete(false);
     setThumbFailed(false);
     setThumb2Failed(false);
-  }, [record]);
+  }, [record, defaultEditing, isEditing]);
 
   useEffect(() => {
     if (!confirmDelete) return;
@@ -149,7 +192,7 @@ export const BookingCard: React.FC<BookingCardProps> = ({
     e.stopPropagation();
     if (!onUpdateRecord) return;
 
-    const numericAmount = Number(String(transferAmountStr).replace(/[,฿\s]|บาท/gi, '').trim());
+    const validAmount = parseTransferAmount(transferAmountStr);
     const finalCheckedInAt = isCheckedIn
       ? checkedInAt.trim() || formatNowCheckInTimestamp()
       : '';
@@ -157,15 +200,37 @@ export const BookingCard: React.FC<BookingCardProps> = ({
       ? ticketCollectedAt.trim() || formatNowCheckInTimestamp()
       : '';
 
+    const trimmedFullName = fullName.trim();
+    const trimmedPhone = phone.trim();
+    const safeSlip1 = sanitizeSafeUrl(slipUrl);
+    const safeSlip2 = sanitizeSafeUrl(slipUrl2);
+    const hasBookingInfo = Boolean(
+      trimmedFullName ||
+        trimmedPhone ||
+        validAmount > 0 ||
+        safeSlip1 ||
+        safeSlip2 ||
+        isPaid ||
+        isCheckedIn ||
+        isTicketCollected
+    );
+    // Automatically stamp today's local date when saving a booking that has no date yet
+    const finalTransferDate = hasValidTransferDate(transferDate)
+      ? transferDate.trim()
+      : hasBookingInfo
+        ? getTodayThaiDateString()
+        : '';
+
     const updated = buildUpdatedSeatRecord(record, {
       tableNumber: tableNumber.trim() || record.tableNumber,
-      fullName: fullName.trim(),
-      phone: phone.trim(),
-      transferAmount: Number.isFinite(numericAmount) ? Math.max(0, numericAmount) : 0,
-      rawTransferAmount: transferAmountStr.trim(),
-      transferDate: transferDate.trim(),
-      slipUrl: sanitizeSafeUrl(slipUrl),
-      slipUrl2: sanitizeSafeUrl(slipUrl2),
+      fullName: trimmedFullName,
+      phone: trimmedPhone,
+      transferAmount: validAmount,
+      rawTransferAmount: validAmount > 0 ? String(validAmount) : '',
+      transferDate: finalTransferDate,
+      paymentMethod,
+      slipUrl: safeSlip1,
+      slipUrl2: safeSlip2,
       isPaid,
       isCheckedIn,
       checkedInAt: finalCheckedInAt,
@@ -176,6 +241,7 @@ export const BookingCard: React.FC<BookingCardProps> = ({
 
     onUpdateRecord(updated);
     setIsEditing(false);
+    setDateAutoFilled(false);
     setSavedNotice(true);
     window.setTimeout(() => setSavedNotice(false), 2000);
   };
@@ -201,6 +267,22 @@ export const BookingCard: React.FC<BookingCardProps> = ({
     const nextPaid = !record.isPaid;
     const updated = buildUpdatedSeatRecord(record, {
       isPaid: nextPaid,
+      ...(nextPaid && !hasValidTransferDate(record.transferDate)
+        ? { transferDate: getTodayThaiDateString() }
+        : {}),
+    });
+    onUpdateRecord(updated);
+    setSavedNotice(true);
+    window.setTimeout(() => setSavedNotice(false), 2000);
+  };
+
+  const handleQuickTogglePaymentMethod = (e?: React.MouseEvent) => {
+    if (e) e.stopPropagation();
+    if (!onUpdateRecord) return;
+    const nextMethod: PaymentMethod =
+      parsePaymentMethod(record.paymentMethod) === 'cash' ? 'transfer' : 'cash';
+    const updated = buildUpdatedSeatRecord(record, {
+      paymentMethod: nextMethod,
     });
     onUpdateRecord(updated);
     setSavedNotice(true);
@@ -215,6 +297,9 @@ export const BookingCard: React.FC<BookingCardProps> = ({
     const updated = buildUpdatedSeatRecord(record, {
       isCheckedIn: nextCheckedIn,
       checkedInAt: nextTime,
+      ...(nextCheckedIn && !hasValidTransferDate(record.transferDate)
+        ? { transferDate: getTodayThaiDateString() }
+        : {}),
     });
     onUpdateRecord(updated);
     setSavedNotice(true);
@@ -229,6 +314,9 @@ export const BookingCard: React.FC<BookingCardProps> = ({
     const updated = buildUpdatedSeatRecord(record, {
       isTicketCollected: nextCollected,
       ticketCollectedAt: nextTime,
+      ...(nextCollected && !hasValidTransferDate(record.transferDate)
+        ? { transferDate: getTodayThaiDateString() }
+        : {}),
     });
     onUpdateRecord(updated);
     setSavedNotice(true);
@@ -244,9 +332,12 @@ export const BookingCard: React.FC<BookingCardProps> = ({
       transferAmount: 0,
       rawTransferAmount: '',
       transferDate: '',
+      paymentMethod: 'transfer',
       slipUrl: '',
       slipUrl2: '',
+      rawPaidStatus: 'FALSE',
       isPaid: false,
+      isBooked: false,
       isCheckedIn: false,
       checkedInAt: '',
       isTicketCollected: false,
@@ -265,6 +356,7 @@ export const BookingCard: React.FC<BookingCardProps> = ({
     try {
       const dataUrl = await compressImageFileToDataUrl(file);
       setSlipUrl(dataUrl);
+      autoStampDateIfBlank(transferDate);
     } catch (err) {
       console.error('Failed to process slip 1 image:', err);
     } finally {
@@ -278,6 +370,7 @@ export const BookingCard: React.FC<BookingCardProps> = ({
     try {
       const dataUrl = await compressImageFileToDataUrl(file);
       setSlipUrl2(dataUrl);
+      autoStampDateIfBlank(transferDate);
     } catch (err) {
       console.error('Failed to process slip 2 image:', err);
     } finally {
@@ -292,6 +385,7 @@ export const BookingCard: React.FC<BookingCardProps> = ({
       const dataUrl = await compressImageFileToDataUrl(file);
       const updated = buildUpdatedSeatRecord(record, {
         slipUrl: dataUrl,
+        transferDate: ensureTodayBookingDate(record.transferDate),
       });
       onUpdateRecord(updated);
       setSavedNotice(true);
@@ -310,6 +404,7 @@ export const BookingCard: React.FC<BookingCardProps> = ({
       const dataUrl = await compressImageFileToDataUrl(file);
       const updated = buildUpdatedSeatRecord(record, {
         slipUrl2: dataUrl,
+        transferDate: ensureTodayBookingDate(record.transferDate),
       });
       onUpdateRecord(updated);
       setSavedNotice(true);
@@ -568,7 +663,11 @@ export const BookingCard: React.FC<BookingCardProps> = ({
                 <input
                   type="text"
                   value={fullName}
-                  onChange={(e) => setFullName(e.target.value)}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setFullName(val);
+                    if (val.trim()) autoStampDateIfBlank(transferDate);
+                  }}
                   placeholder="เช่น คุณสมชาย ใจดี (เว้นว่างหากโต๊ะว่าง)"
                   className="w-full px-3.5 py-2 text-sm text-slate-900 bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:border-slate-900 focus:outline-none"
                 />
@@ -582,51 +681,133 @@ export const BookingCard: React.FC<BookingCardProps> = ({
                 <input
                   type="text"
                   value={phone}
-                  onChange={(e) => setPhone(e.target.value)}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setPhone(val);
+                    if (val.trim()) autoStampDateIfBlank(transferDate);
+                  }}
                   placeholder="เช่น 081-234-5678"
                   className="w-full px-3.5 py-2 text-sm font-mono text-slate-900 bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:border-slate-900 focus:outline-none"
                 />
               </div>
 
-              {/* ยอดโอน */}
-              <div className="space-y-1">
+              {/* ยอดเงินชำระ (ใส่เองได้อย่างอิสระ + ปุ่มลัด) */}
+              <div className="space-y-1 sm:col-span-2 lg:col-span-2">
                 <label className="block text-xs font-bold text-slate-700">
-                  ยอดโอน (บาท) (คอลัมน์ D)
+                  ยอดเงินชำระ (บาท) — พิมพ์ใส่เองได้ทุกยอด เช่น 10, 20, 50, 100 (คอลัมน์ D)
                 </label>
-                <input
-                  type="number"
-                  step="any"
-                  min="0"
+                <CustomAmountInput
                   value={transferAmountStr}
-                  onChange={(e) => setTransferAmountStr(e.target.value)}
-                  placeholder="เช่น 3500"
-                  className="w-full px-3.5 py-2 text-sm font-mono font-bold text-slate-900 bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:border-slate-900 focus:outline-none"
+                  onChange={(val) => {
+                    setTransferAmountStr(val);
+                    if (parseTransferAmount(val) > 0) autoStampDateIfBlank(transferDate);
+                  }}
+                  defaultPrice={concertDefaultPrice}
+                  compact
                 />
               </div>
 
-              {/* วันที่โอน */}
+              {/* ช่องทางชำระเงิน: เงินโอน vs เงินสด */}
               <div className="space-y-1">
                 <label className="block text-xs font-bold text-slate-700">
-                  วันที่โอน / เวลาโอน (คอลัมน์ E)
+                  ช่องทางชำระเงิน (เงินโอน / เงินสด)
                 </label>
-                <input
-                  type="text"
-                  value={transferDate}
-                  onChange={(e) => setTransferDate(e.target.value)}
-                  placeholder="เช่น 31/10/2569 14:30"
-                  className="w-full px-3.5 py-2 text-sm font-mono text-slate-900 bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:border-slate-900 focus:outline-none"
-                />
+                <div className="grid grid-cols-2 gap-2 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setPaymentMethod('transfer')}
+                    className={`py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 border transition-colors cursor-pointer ${
+                      paymentMethod === 'transfer'
+                        ? 'bg-blue-600 text-white border-blue-600 shadow-2xs'
+                        : 'bg-slate-50 text-slate-600 border-slate-300 hover:bg-slate-100'
+                    }`}
+                  >
+                    <Landmark className="w-3.5 h-3.5" />
+                    เงินโอน
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPaymentMethod('cash')}
+                    className={`py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 border transition-colors cursor-pointer ${
+                      paymentMethod === 'cash'
+                        ? 'bg-emerald-600 text-white border-emerald-600 shadow-2xs'
+                        : 'bg-slate-50 text-slate-600 border-slate-300 hover:bg-slate-100'
+                    }`}
+                  >
+                    <Banknote className="w-3.5 h-3.5" />
+                    เงินสด
+                  </button>
+                </div>
+              </div>
+
+              {/* วันที่โอน */}
+              <div className="space-y-1 sm:col-span-2 lg:col-span-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="block text-xs font-bold text-slate-700">
+                    วันที่จอง / วันที่ชำระเงิน (คอลัมน์ E)
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    {dateAutoFilled && (
+                      <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-100 text-emerald-800">
+                        ลงวันที่อัตโนมัติ
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTransferDate(getTodayThaiDateString());
+                        setDateAutoFilled(true);
+                      }}
+                      className="text-[11px] font-bold text-indigo-600 hover:underline cursor-pointer"
+                    >
+                      ใช้วันนี้
+                    </button>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={transferDate}
+                    onChange={(e) => {
+                      setTransferDate(e.target.value);
+                      setDateAutoFilled(false);
+                    }}
+                    placeholder={`ลงวันที่วันนี้ (${getTodayThaiDateString()}) อัตโนมัติ`}
+                    className="flex-1 min-w-0 px-3 py-2 text-sm font-mono text-slate-900 bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:border-slate-900 focus:outline-none"
+                  />
+                  <label
+                    title="เลือกวันที่จากปฏิทิน"
+                    className="relative inline-flex items-center justify-center px-2.5 py-2 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-xl cursor-pointer shrink-0"
+                  >
+                    <Calendar className="w-4 h-4 text-slate-700" />
+                    <input
+                      type="date"
+                      value={parseBookingDay(transferDate).isoDate || ''}
+                      onChange={(e) => {
+                        const formatted = isoDateToThaiInputString(e.target.value);
+                        if (formatted) {
+                          setTransferDate(formatted);
+                          setDateAutoFilled(false);
+                        }
+                      }}
+                      className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
+                    />
+                  </label>
+                </div>
               </div>
 
               {/* สถานะการชำระเงิน (โอนแล้ว คอลัมน์ G) */}
               <div className="space-y-1">
                 <label className="block text-xs font-bold text-slate-700">
-                  สถานะการชำระเงิน (คอลัมน์ G: โอนแล้ว)
+                  สถานะการชำระเงิน (คอลัมน์ G)
                 </label>
                 <div className="grid grid-cols-2 gap-2 pt-0.5">
                   <button
                     type="button"
-                    onClick={() => setIsPaid(true)}
+                    onClick={() => {
+                      setIsPaid(true);
+                      autoStampDateIfBlank(transferDate);
+                    }}
                     className={`py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 border transition-colors cursor-pointer ${
                       isPaid
                         ? 'bg-emerald-600 text-white border-emerald-600 shadow-2xs'
@@ -664,6 +845,7 @@ export const BookingCard: React.FC<BookingCardProps> = ({
                     onClick={() => {
                       setIsCheckedIn(true);
                       if (!checkedInAt) setCheckedInAt(formatNowCheckInTimestamp());
+                      autoStampDateIfBlank(transferDate);
                     }}
                     className={`py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 border transition-colors cursor-pointer ${
                       isCheckedIn
@@ -716,6 +898,7 @@ export const BookingCard: React.FC<BookingCardProps> = ({
                       setIsTicketCollected(true);
                       if (!ticketCollectedAt)
                         setTicketCollectedAt(formatNowCheckInTimestamp());
+                      autoStampDateIfBlank(transferDate);
                     }}
                     className={`py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 border transition-colors cursor-pointer ${
                       isTicketCollected
@@ -784,7 +967,10 @@ export const BookingCard: React.FC<BookingCardProps> = ({
                   <input
                     type="text"
                     value={slipUrl}
-                    onChange={(e) => setSlipUrl(e.target.value)}
+                    onChange={(e) => {
+                      setSlipUrl(e.target.value);
+                      if (e.target.value.trim()) autoStampDateIfBlank(transferDate);
+                    }}
                     placeholder="วาง URL ลิงก์สลิปที่ 1 หรืออัปโหลดรูป..."
                     className="flex-1 min-w-[180px] px-3 py-2 text-xs font-mono text-slate-900 bg-white border-2 border-slate-300 rounded-xl focus:border-slate-900 focus:outline-none"
                   />
@@ -829,7 +1015,10 @@ export const BookingCard: React.FC<BookingCardProps> = ({
                   <input
                     type="text"
                     value={slipUrl2}
-                    onChange={(e) => setSlipUrl2(e.target.value)}
+                    onChange={(e) => {
+                      setSlipUrl2(e.target.value);
+                      if (e.target.value.trim()) autoStampDateIfBlank(transferDate);
+                    }}
                     placeholder="วาง URL ลิงก์สลิปที่ 2 หรืออัปโหลดรูป..."
                     className="flex-1 min-w-[180px] px-3 py-2 text-xs font-mono text-slate-900 bg-white border-2 border-slate-300 rounded-xl focus:border-slate-900 focus:outline-none"
                   />
@@ -1060,13 +1249,42 @@ export const BookingCard: React.FC<BookingCardProps> = ({
             {/* Section 2: ข้อมูลการชำระเงิน การรับบัตร & เช็คอิน */}
             <div className="lg:col-span-4 bg-white text-slate-900 rounded-2xl p-4 border-2 border-slate-900/15 shadow-xs flex flex-col justify-between space-y-3">
               <div className="pb-3 border-b border-slate-100">
-                <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
-                  ยอดโอน &amp; สถานะหน้างาน
-                </p>
-                <div className="flex items-baseline justify-between gap-2 mt-1">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                    ยอดชำระ &amp; สถานะหน้างาน
+                  </p>
+                  <button
+                    type="button"
+                    onClick={handleQuickTogglePaymentMethod}
+                    disabled={!onUpdateRecord}
+                    title={
+                      onUpdateRecord
+                        ? 'คลิกเพื่อสลับช่องทางชำระเงิน (เงินโอน / เงินสด)'
+                        : undefined
+                    }
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold border transition-colors ${
+                      parsePaymentMethod(record.paymentMethod) === 'cash'
+                        ? 'bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-emerald-100'
+                        : 'bg-blue-50 text-blue-800 border-blue-300 hover:bg-blue-100'
+                    } ${onUpdateRecord ? 'cursor-pointer' : ''}`}
+                  >
+                    {parsePaymentMethod(record.paymentMethod) === 'cash' ? (
+                      <>
+                        <Banknote className="w-3 h-3" />
+                        เงินสด
+                      </>
+                    ) : (
+                      <>
+                        <Landmark className="w-3 h-3" />
+                        เงินโอน
+                      </>
+                    )}
+                  </button>
+                </div>
+                <div className="flex items-baseline justify-between gap-2 mt-1.5">
                   <span className="text-xs font-medium text-slate-500 flex items-center gap-1">
                     <CreditCard className="w-3.5 h-3.5 text-slate-400" />
-                    ยอดโอนสุทธิ
+                    ยอดเงินสุทธิ
                   </span>
                   <p className="text-xl sm:text-2xl font-extrabold font-mono tabular-nums text-slate-900">
                     {formatBaht(record.transferAmount, record.rawTransferAmount)}
@@ -1078,7 +1296,7 @@ export const BookingCard: React.FC<BookingCardProps> = ({
                 <div className="flex items-center justify-between gap-2 py-1 px-2.5 rounded-lg bg-slate-50 border border-slate-200/80">
                   <span className="text-slate-500 flex items-center gap-1.5">
                     <Calendar className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                    วันที่โอน
+                    วันที่จอง / ชำระ
                   </span>
                   <span className="font-mono tabular-nums font-bold text-slate-800">
                     {record.transferDate || '-'}
@@ -1095,12 +1313,12 @@ export const BookingCard: React.FC<BookingCardProps> = ({
                     {record.isPaid ? (
                       <>
                         <CheckCircle2 className="w-3.5 h-3.5" />
-                        ชำระแล้ว
+                        ชำระแล้ว ({getPaymentMethodLabel(record.paymentMethod)})
                       </>
                     ) : (
                       <>
                         <XCircle className="w-3.5 h-3.5" />
-                        ยังไม่ชำระ
+                        ยังไม่ชำระ ({getPaymentMethodLabel(record.paymentMethod)})
                       </>
                     )}
                   </span>
@@ -1339,7 +1557,7 @@ export const BookingCard: React.FC<BookingCardProps> = ({
                 subtitle: record.fullName
                   ? `ผู้จอง: ${record.fullName}${record.phone ? ` (${record.phone})` : ''}`
                   : `แผ่นงาน ${record.sheetName} · แถวที่ ${record.rowNumber}`,
-                badgeText: `โซน ${record.categoryName} · สลิปที่ 1`,
+                badgeText: `โซน ${record.categoryName} · ${getPaymentMethodLabel(record.paymentMethod)} · สลิปที่ 1`,
                 accentColor: categoryColor,
                 amountText: formatBaht(record.transferAmount, record.rawTransferAmount),
                 dateText: record.transferDate || '-',
@@ -1349,9 +1567,13 @@ export const BookingCard: React.FC<BookingCardProps> = ({
                   ? (newDataUrl) => {
                       if (isEditing) {
                         setSlipUrl(newDataUrl);
+                        if (newDataUrl) autoStampDateIfBlank(transferDate);
                       } else {
                         const updated = buildUpdatedSeatRecord(record, {
                           slipUrl: newDataUrl,
+                          ...(newDataUrl
+                            ? { transferDate: ensureTodayBookingDate(record.transferDate) }
+                            : {}),
                         });
                         onUpdateRecord(updated);
                       }
@@ -1365,7 +1587,7 @@ export const BookingCard: React.FC<BookingCardProps> = ({
                 subtitle: record.fullName
                   ? `ผู้จอง: ${record.fullName}${record.phone ? ` (${record.phone})` : ''}`
                   : `แผ่นงาน ${record.sheetName} · แถวที่ ${record.rowNumber}`,
-                badgeText: `โซน ${record.categoryName} · สลิปที่ 2`,
+                badgeText: `โซน ${record.categoryName} · ${getPaymentMethodLabel(record.paymentMethod)} · สลิปที่ 2`,
                 accentColor: categoryColor,
                 amountText: formatBaht(record.transferAmount, record.rawTransferAmount),
                 dateText: record.transferDate || '-',
@@ -1375,9 +1597,13 @@ export const BookingCard: React.FC<BookingCardProps> = ({
                   ? (newDataUrl) => {
                       if (isEditing) {
                         setSlipUrl2(newDataUrl);
+                        if (newDataUrl) autoStampDateIfBlank(transferDate);
                       } else {
                         const updated = buildUpdatedSeatRecord(record, {
                           slipUrl2: newDataUrl,
+                          ...(newDataUrl
+                            ? { transferDate: ensureTodayBookingDate(record.transferDate) }
+                            : {}),
                         });
                         onUpdateRecord(updated);
                       }

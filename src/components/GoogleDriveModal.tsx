@@ -23,6 +23,7 @@ import {
 import {
   CategoryConfig,
   CategorySheetResult,
+  ConcertEvent,
   ExpenseRecord,
 } from '../types/booking';
 import { CloudSystemState } from '../services/sheetsApi';
@@ -61,6 +62,9 @@ interface GoogleDriveModalProps {
   expenses: ExpenseRecord[];
   spreadsheetTitle: string;
   availableSheets: string[];
+  concerts?: ConcertEvent[];
+  activeConcertId?: string;
+  activeConcertName?: string;
   connectionState: DriveConnectionState;
   lastUploadedFile: DriveUploadedFile | null;
   onUploadSuccess: (file: DriveUploadedFile) => void;
@@ -117,6 +121,9 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({
   expenses,
   spreadsheetTitle,
   availableSheets,
+  concerts,
+  activeConcertId,
+  activeConcertName,
   connectionState,
   lastUploadedFile,
   onUploadSuccess,
@@ -319,15 +326,15 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({
         const excelBytes = generateCurrentDataExcelBytes(
           categories,
           categoryResults,
-          expenses
+          expenses,
+          activeConcertName || spreadsheetTitle
         );
         uploaded = await uploadFileToGoogleDrive({
           filename: finalName,
           mimeType:
             'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
           content: excelBytes,
-          description:
-            'VIP & Standard Seat Booking & Back-Office Expenses Excel Export',
+          description: `VIP & Standard Seat Booking & Back-Office Expenses Excel Export${activeConcertName ? ` — ${activeConcertName}` : ''}`,
           existingFileId: options.existingFileId,
         });
       } else {
@@ -336,16 +343,17 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({
           categoryResults,
           expenses,
           spreadsheetTitle:
-            spreadsheetTitle || 'VIP & Standard Seat Booking System',
+            activeConcertName || spreadsheetTitle || 'VIP & Standard Seat Booking System',
           availableSheets,
           updatedAt: new Date().toISOString(),
+          ...(concerts && concerts.length > 0 ? { concerts, activeConcertId } : {}),
         };
         uploaded = await uploadFileToGoogleDrive({
           filename: finalName,
           mimeType: 'application/json',
           content: JSON.stringify(payload, null, 2),
           description:
-            'VIP & Standard Seat Booking System Complete JSON Backup',
+            'VIP & Standard Multi-Concert Seat Booking System Complete JSON Backup',
           existingFileId: options.existingFileId,
         });
       }
@@ -882,7 +890,9 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({
                   3. Save to Google Drive (อัปเดตไฟล์เดิมอัตโนมัติ ไม่สร้างไฟล์ซ้ำ)
                 </h3>
                 <p className="text-xs text-slate-500">
-                  ข้อมูลที่จะบันทึก: {categories.length} โซน · {totalSeats} โต๊ะ · {expenses.length} รายการรายจ่าย
+                  {concerts && concerts.length > 1
+                    ? `JSON สำรองครบทั้ง ${concerts.length} งานคอนเสิร์ต · งานที่เลือกอยู่: ${activeConcertName || spreadsheetTitle} (${categories.length} โซน · ${totalSeats} โต๊ะ · ${expenses.length} รายการรายจ่าย)`
+                    : `งานที่เลือกอยู่: ${activeConcertName || spreadsheetTitle || 'คอนเสิร์ตหลัก'} · ${categories.length} โซน · ${totalSeats} โต๊ะ · ${expenses.length} รายการรายจ่าย`}
                 </p>
               </div>
               {matchedExistingFile && (

@@ -26,6 +26,7 @@ import {
   ActiveTab,
   CategoryConfig,
   CategorySheetResult,
+  ConcertEvent,
   DriveFilterMode,
   ExpenseRecord,
   SeatRecord,
@@ -66,14 +67,21 @@ import {
   buildBatchReadResponseFromSheets,
   buildCloudSystemStateFromExcelBuffer,
   buildUpdatedSeatRecord,
+  createConcertEvent,
   createInitialTemplateResponse,
+  DEFAULT_CONCERT_ID,
+  DEFAULT_CONCERT_NAME,
   exportCurrentDataToExcel,
   generateCurrentDataExcelBytes,
+  parsePaymentMethod,
   resolveColumnMapFromRow,
   STANDARD_TEMPLATE_HEADERS,
   validateAndHydrateCloudState,
 } from './utils/excelTemplate';
+import { isActiveBookedSeat } from './utils/dateAndTable';
 import { Navbar } from './components/Navbar';
+import { ConcertSelectorBar } from './components/ConcertSelectorBar';
+import { ConcertFormValues, ConcertModal } from './components/ConcertModal';
 import { LookupView } from './components/LookupView';
 import { DashboardView } from './components/DashboardView';
 import { SeatMapView } from './components/SeatMapView';
@@ -83,6 +91,8 @@ import { ExcelTemplateImporter } from './components/ExcelTemplateImporter';
 import { GoogleDriveModal } from './components/GoogleDriveModal';
 import { MoveTableModal } from './components/MoveTableModal';
 
+const STORAGE_KEY_CONCERTS = 'seat_lookup_concerts_v1';
+const STORAGE_KEY_ACTIVE_CONCERT = 'seat_lookup_active_concert_v1';
 const STORAGE_KEY_CATEGORIES = 'seat_lookup_categories_v1';
 const STORAGE_KEY_SPREADSHEET_ID = 'seat_lookup_spreadsheet_id_v2';
 const STORAGE_KEY_TEMPLATE_SESSION = 'seat_lookup_template_session_v2';
@@ -125,7 +135,20 @@ function loadSavedTemplateSession(): BatchReadResponse | null {
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     if (parsed && Array.isArray(parsed.categoryResults)) {
-      return parsed as BatchReadResponse;
+      const normalizedResults: CategorySheetResult[] = parsed.categoryResults.map(
+        (catRes: CategorySheetResult) => ({
+          ...catRes,
+          records: Array.isArray(catRes?.records)
+            ? catRes.records
+                .filter((r): r is SeatRecord => Boolean(r && typeof r === 'object'))
+                .map((r) => buildUpdatedSeatRecord(r, {}))
+            : [],
+        })
+      );
+      return {
+        ...(parsed as BatchReadResponse),
+        categoryResults: normalizedResults,
+      };
     }
   } catch (e) {
     console.error('Failed to load template session:', e);
@@ -145,6 +168,120 @@ function loadSavedExpenses(): ExpenseRecord[] {
     console.error('Failed to load expenses:', e);
   }
   return [];
+}
+
+function normalizeConcertRecords(concert: ConcertEvent): ConcertEvent {
+  const cId = concert.id || DEFAULT_CONCERT_ID;
+  return {
+    ...concert,
+    id: cId,
+    categories:
+      Array.isArray(concert.categories) && concert.categories.length > 0
+        ? concert.categories
+        : DEFAULT_CATEGORIES,
+    categoryResults: Array.isArray(concert.categoryResults)
+      ? concert.categoryResults.map((catRes) => ({
+          ...catRes,
+          records: Array.isArray(catRes.records)
+            ? catRes.records
+                .filter((r): r is SeatRecord => Boolean(r && typeof r === 'object'))
+                .map((r) =>
+                  buildUpdatedSeatRecord(
+                    {
+                      ...r,
+                      concertId: r.concertId || cId,
+                      paymentMethod: parsePaymentMethod(r.paymentMethod),
+                    },
+                    {}
+                  )
+                )
+            : [],
+        }))
+      : [],
+    expenses: Array.isArray(concert.expenses)
+      ? concert.expenses.map((e) => ({
+          ...e,
+          concertId: e.concertId || cId,
+        }))
+      : [],
+    spreadsheetId: concert.spreadsheetId || 'template-import',
+    spreadsheetTitle: concert.spreadsheetTitle || concert.name || DEFAULT_CONCERT_NAME,
+    availableSheets: Array.isArray(concert.availableSheets)
+      ? concert.availableSheets
+      : (concert.categories || DEFAULT_CATEGORIES).map((c) => c.sheetName),
+  };
+}
+
+/**
+ * Loads persisted multi-concert workspace or smoothly migrates legacy single-event localStorage data
+ * into a default concert so no existing bookings or expenses are ever lost.
+ */
+function loadInitialConcertsState(): {
+  concerts: ConcertEvent[];
+  activeConcertId: string;
+} {
+  try {
+    const rawConcerts = localStorage.getItem(STORAGE_KEY_CONCERTS);
+    if (rawConcerts) {
+      const parsed = JSON.parse(rawConcerts);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        const cleanConcerts = parsed
+          .filter((c): c is ConcertEvent => Boolean(c && typeof c === 'object'))
+          .map(normalizeConcertRecords);
+        if (cleanConcerts.length > 0) {
+          const savedActiveId = localStorage.getItem(STORAGE_KEY_ACTIVE_CONCERT) || '';
+          const activeId = cleanConcerts.some((c) => c.id === savedActiveId)
+            ? savedActiveId
+            : cleanConcerts[0].id;
+          return { concerts: cleanConcerts, activeConcertId: activeId };
+        }
+      }
+    }
+  } catch (e) {
+    console.error('Failed to load concerts from localStorage:', e);
+  }
+
+  // One-time migration from legacy single-event localStorage keys
+  const legacyCategories = loadSavedCategories();
+  const legacySession = loadSavedTemplateSession();
+  const legacyExpenses = loadSavedExpenses();
+  const legacySheetId =
+    legacySession
+      ? 'template-import'
+      : localStorage.getItem(STORAGE_KEY_SPREADSHEET_ID) || 'template-import';
+
+  const baseSession = legacySession || createInitialTemplateResponse(legacyCategories);
+  const nowIso = new Date().toISOString();
+
+  const migratedConcert = normalizeConcertRecords({
+    id: DEFAULT_CONCERT_ID,
+    name:
+      baseSession.spreadsheetTitle &&
+      baseSession.spreadsheetTitle !== 'ตารางแม่แบบเริ่มต้น (VIP 20 โต๊ะ / Standard 30 โต๊ะ)'
+        ? baseSession.spreadsheetTitle
+        : DEFAULT_CONCERT_NAME,
+    eventDate: '',
+    notes: '',
+    categories: legacyCategories,
+    categoryResults: baseSession.categoryResults,
+    expenses: legacyExpenses,
+    spreadsheetId: legacySheetId,
+    spreadsheetTitle: baseSession.spreadsheetTitle || DEFAULT_CONCERT_NAME,
+    spreadsheetUrl: baseSession.spreadsheetUrl || '',
+    availableSheets:
+      baseSession.availableSheets || legacyCategories.map((c) => c.sheetName),
+    lastSyncedAt: baseSession.fetchedAt || nowIso,
+    createdAt: nowIso,
+  });
+
+  try {
+    localStorage.setItem(STORAGE_KEY_CONCERTS, JSON.stringify([migratedConcert]));
+    localStorage.setItem(STORAGE_KEY_ACTIVE_CONCERT, migratedConcert.id);
+  } catch {
+    // ignore initial storage errors
+  }
+
+  return { concerts: [migratedConcert], activeConcertId: migratedConcert.id };
 }
 
 function getCanonicalFilename(format: 'xlsx' | 'json'): string {
@@ -212,46 +349,38 @@ export default function App() {
   } | null>(null);
   const [pendingQuickRestore, setPendingQuickRestore] = useState<DriveUploadedFile | null>(null);
 
-  // Configuration & Expenses State
-  const [categories, setCategories] = useState<CategoryConfig[]>(loadSavedCategories);
-  const [expenses, setExpenses] = useState<ExpenseRecord[]>(loadSavedExpenses);
+  // Multi-Concert State (strictly isolates layouts, bookings, expenses, and summaries per concert)
+  const initialConcertsBoot = useMemo(() => loadInitialConcertsState(), []);
+  const [concerts, setConcerts] = useState<ConcertEvent[]>(initialConcertsBoot.concerts);
+  const [activeConcertId, setActiveConcertId] = useState<string>(
+    initialConcertsBoot.activeConcertId
+  );
+  const [isConcertModalOpen, setIsConcertModalOpen] = useState<boolean>(false);
+  const [editingConcert, setEditingConcert] = useState<ConcertEvent | null>(null);
   const [storageWarning, setStorageWarning] = useState<string | null>(null);
 
-  // Load persisted Excel template session if available (or auto-create default template)
-  const initialTemplateSession = useMemo(() => {
-    const saved = loadSavedTemplateSession();
-    if (saved) return saved;
-    const initialCategories = loadSavedCategories();
-    const defaultRes = createInitialTemplateResponse(initialCategories);
-    try {
-      localStorage.setItem(STORAGE_KEY_TEMPLATE_SESSION, JSON.stringify(defaultRes));
-      localStorage.removeItem(STORAGE_KEY_SPREADSHEET_ID);
-    } catch {
-      // ignore initial storage error
-    }
-    return defaultRes;
-  }, []);
+  const activeConcert = useMemo<ConcertEvent>(() => {
+    return concerts.find((c) => c.id === activeConcertId) || concerts[0];
+  }, [concerts, activeConcertId]);
 
-  const [spreadsheetId, setSpreadsheetId] = useState<string>(() => {
-    if (initialTemplateSession) return 'template-import';
-    return localStorage.getItem(STORAGE_KEY_SPREADSHEET_ID) || 'template-import';
-  });
+  const categories = activeConcert.categories;
+  const categoryResults = activeConcert.categoryResults;
+  const expenses = activeConcert.expenses;
+  const spreadsheetId = activeConcert.spreadsheetId || 'template-import';
+  const spreadsheetTitle = activeConcert.spreadsheetTitle || activeConcert.name;
+  const spreadsheetUrl = activeConcert.spreadsheetUrl || '';
+  const availableSheets = activeConcert.availableSheets || [];
+  const lastSyncedAt = activeConcert.lastSyncedAt || null;
 
-  const [spreadsheetTitle, setSpreadsheetTitle] = useState<string>(
-    () => initialTemplateSession?.spreadsheetTitle || ''
+  const updateActiveConcert = useCallback(
+    (updater: (concert: ConcertEvent) => ConcertEvent) => {
+      setConcerts((prev) =>
+        prev.map((c) => (c.id === activeConcertId ? updater(c) : c))
+      );
+    },
+    [activeConcertId]
   );
-  const [spreadsheetUrl, setSpreadsheetUrl] = useState<string>(
-    () => initialTemplateSession?.spreadsheetUrl || ''
-  );
-  const [availableSheets, setAvailableSheets] = useState<string[]>(
-    () => initialTemplateSession?.availableSheets || []
-  );
-  const [categoryResults, setCategoryResults] = useState<CategorySheetResult[]>(
-    () => initialTemplateSession?.categoryResults || []
-  );
-  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(
-    () => initialTemplateSession?.fetchedAt || null
-  );
+
   const [isLoadingData, setIsLoadingData] = useState<boolean>(false);
   const [dataError, setDataError] = useState<string | null>(null);
 
@@ -306,46 +435,10 @@ export default function App() {
     return () => unsubscribe();
   }, []);
 
-  // Safely persist categories in localStorage
+  // Safely persist all concerts and active concert selection in localStorage
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_KEY_CATEGORIES, JSON.stringify(categories));
-    } catch (e) {
-      console.error('Failed to save categories:', e);
-    }
-  }, [categories]);
-
-  // Safely persist expenses in localStorage
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY_EXPENSES, JSON.stringify(expenses));
-      setStorageWarning(null);
-    } catch (e: any) {
-      if (e?.name === 'QuotaExceededError') {
-        setStorageWarning(
-          'พื้นที่เก็บข้อมูลในเบราว์เซอร์ใกล้เต็ม กรุณาบันทึกข้อมูลขึ้น Google Drive เพื่อสำรองข้อมูลอย่างปลอดภัย'
-        );
-      }
-      console.error('Failed to save expenses:', e);
-    }
-  }, [expenses]);
-
-  // Safely persist current session categoryResults whenever modified
-  useEffect(() => {
-    if (categoryResults.length === 0) return;
-    try {
-      const sessionPayload: BatchReadResponse = {
-        spreadsheetId: spreadsheetId || 'template-import',
-        spreadsheetTitle: spreadsheetTitle || 'ข้อมูลการจองโต๊ะ (แก้ไขล่าสุด)',
-        spreadsheetUrl,
-        availableSheets,
-        categoryResults,
-        fetchedAt: lastSyncedAt || new Date().toISOString(),
-      };
-      localStorage.setItem(
-        STORAGE_KEY_TEMPLATE_SESSION,
-        JSON.stringify(sessionPayload)
-      );
+      localStorage.setItem(STORAGE_KEY_CONCERTS, JSON.stringify(concerts));
       setStorageWarning(null);
     } catch (e: any) {
       if (e?.name === 'QuotaExceededError') {
@@ -353,40 +446,107 @@ export default function App() {
           'พื้นที่เก็บข้อมูลในเบราว์เซอร์เต็ม (อาจเกิดจากรูปสลิปจำนวนมาก) กรุณาบันทึกไฟล์สำรองขึ้น Google Drive ทันที'
         );
       }
-      console.error('Failed to persist session records:', e);
+      console.error('Failed to persist concerts:', e);
     }
-  }, [categoryResults, spreadsheetId, spreadsheetTitle, spreadsheetUrl, availableSheets, lastSyncedAt]);
+  }, [concerts]);
 
-  // Persist spreadsheetId in localStorage (only for real Sheets spreadsheet IDs)
   useEffect(() => {
     try {
-      if (spreadsheetId && spreadsheetId !== 'template-import') {
-        localStorage.setItem(STORAGE_KEY_SPREADSHEET_ID, spreadsheetId);
-      } else if (!spreadsheetId) {
-        localStorage.removeItem(STORAGE_KEY_SPREADSHEET_ID);
-      }
+      localStorage.setItem(STORAGE_KEY_ACTIVE_CONCERT, activeConcertId);
     } catch (e) {
-      console.error('Failed to save spreadsheetId:', e);
+      console.error('Failed to save active concert ID:', e);
     }
-  }, [spreadsheetId]);
+  }, [activeConcertId]);
 
-  const applyBatchResponse = useCallback((res: BatchReadResponse, isTemplate = false) => {
-    setSpreadsheetId(isTemplate ? 'template-import' : res.spreadsheetId);
-    setSpreadsheetTitle(res.spreadsheetTitle);
-    setSpreadsheetUrl(res.spreadsheetUrl || '');
-    setAvailableSheets(res.availableSheets || []);
-    setCategoryResults(res.categoryResults || []);
-    setLastSyncedAt(res.fetchedAt);
+  const applyBatchResponse = useCallback(
+    (res: BatchReadResponse, isTemplate = false) => {
+      updateActiveConcert((concert) => ({
+        ...concert,
+        spreadsheetId: isTemplate ? 'template-import' : res.spreadsheetId,
+        spreadsheetTitle: res.spreadsheetTitle || concert.name,
+        spreadsheetUrl: res.spreadsheetUrl || '',
+        availableSheets: res.availableSheets || [],
+        categoryResults: (res.categoryResults || []).map((catRes) => ({
+          ...catRes,
+          records: (catRes.records || []).map((rec) => ({
+            ...rec,
+            concertId: concert.id,
+            paymentMethod: parsePaymentMethod(rec.paymentMethod),
+          })),
+        })),
+        lastSyncedAt: res.fetchedAt || new Date().toISOString(),
+      }));
+      setDataError(null);
+    },
+    [updateActiveConcert]
+  );
+
+  // Concert Switch / Create / Edit / Delete Handlers
+  const handleSelectConcert = useCallback((concertId: string) => {
+    setActiveConcertId(concertId);
+    setSeatMapCategoryFilter('all');
+    setMoveModalSourceSeatId(null);
     setDataError(null);
-
-    if (!isTemplate) {
-      try {
-        localStorage.removeItem(STORAGE_KEY_TEMPLATE_SESSION);
-      } catch {
-        // ignore
-      }
-    }
   }, []);
+
+  const handleSubmitConcert = useCallback(
+    (values: ConcertFormValues, editingConcertId?: string) => {
+      if (editingConcertId) {
+        setConcerts((prev) =>
+          prev.map((c) =>
+            c.id === editingConcertId
+              ? {
+                  ...c,
+                  name: values.name,
+                  eventDate: values.eventDate,
+                  notes: values.notes,
+                  defaultPrice: values.defaultPrice,
+                  spreadsheetTitle:
+                    c.spreadsheetTitle === c.name || !c.spreadsheetTitle
+                      ? values.name
+                      : c.spreadsheetTitle,
+                }
+              : c
+          )
+        );
+        setTransferNotice(`บันทึกการแก้ไขงาน "${values.name}" เรียบร้อยแล้ว`);
+        return;
+      }
+
+      const newConcert = createConcertEvent({
+        name: values.name,
+        eventDate: values.eventDate,
+        notes: values.notes,
+        defaultPrice: values.defaultPrice,
+        useEmptyLayout: values.useEmptyLayout,
+      });
+      setConcerts((prev) => [...prev, newConcert]);
+      setActiveConcertId(newConcert.id);
+      setSeatMapCategoryFilter('all');
+      setMoveModalSourceSeatId(null);
+      setDataError(null);
+      setTransferNotice(`สร้างงานคอนเสิร์ตใหม่ "${newConcert.name}" เรียบร้อยแล้ว`);
+    },
+    []
+  );
+
+  const handleDeleteConcert = useCallback(
+    (concertId: string) => {
+      setConcerts((prev) => {
+        if (prev.length <= 1) return prev;
+        const target = prev.find((c) => c.id === concertId);
+        const remaining = prev.filter((c) => c.id !== concertId);
+        if (activeConcertId === concertId && remaining.length > 0) {
+          setActiveConcertId(remaining[0].id);
+        }
+        if (target) {
+          setTransferNotice(`ลบงานคอนเสิร์ต "${target.name}" เรียบร้อยแล้ว`);
+        }
+        return remaining;
+      });
+    },
+    [activeConcertId]
+  );
 
   /**
    * REAL Google Identity Services (GIS) OAuth 2.0 Sign-In for Google Drive
@@ -448,15 +608,15 @@ export default function App() {
           const excelBytes = generateCurrentDataExcelBytes(
             categories,
             categoryResults,
-            expenses
+            expenses,
+            activeConcert.name
           );
           uploaded = await uploadFileToGoogleDrive({
             filename,
             mimeType:
               'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
             content: excelBytes,
-            description:
-              'VIP & Standard Seat Booking & Back-Office Expenses Excel Export',
+            description: `VIP & Standard Seat Booking & Back-Office Expenses Excel Export — ${activeConcert.name}`,
             existingFileId: forceNewCopy ? undefined : existingFileId,
           });
         } else {
@@ -465,16 +625,18 @@ export default function App() {
             categoryResults,
             expenses,
             spreadsheetTitle:
-              spreadsheetTitle || 'VIP & Standard Seat Booking System',
+              activeConcert.name || spreadsheetTitle || 'VIP & Standard Seat Booking System',
             availableSheets,
             updatedAt: new Date().toISOString(),
+            concerts,
+            activeConcertId,
           };
           uploaded = await uploadFileToGoogleDrive({
             filename,
             mimeType: 'application/json',
             content: JSON.stringify(payload, null, 2),
             description:
-              'VIP & Standard Seat Booking System Complete JSON Backup',
+              'VIP & Standard Multi-Concert Seat Booking System Complete JSON Backup',
             existingFileId: forceNewCopy ? undefined : existingFileId,
           });
         }
@@ -493,7 +655,16 @@ export default function App() {
         setIsDriveUploading(false);
       }
     },
-    [categories, categoryResults, expenses, spreadsheetTitle, availableSheets]
+    [
+      categories,
+      categoryResults,
+      expenses,
+      activeConcert.name,
+      spreadsheetTitle,
+      availableSheets,
+      concerts,
+      activeConcertId,
+    ]
   );
 
   /**
@@ -554,35 +725,77 @@ export default function App() {
 
   /**
    * Restore full validated app state from a real JSON or Excel backup file downloaded from Google Drive
+   * - Supports both multi-concert JSON backups and legacy single-event backups seamlessly.
+   * - When restoring an Excel (.xlsx) workbook while multiple concerts exist, updates only the active concert.
    */
   const handleRestoreFromGoogleDrive = useCallback(
     (state: CloudSystemState, sourceFile: DriveUploadedFile) => {
       const hydrated = validateAndHydrateCloudState(state, categories);
-      setCategories(hydrated.categories);
-      setExpenses(hydrated.expenses);
-      applyBatchResponse(
-        {
-          spreadsheetId: 'template-import',
-          spreadsheetTitle:
-            hydrated.spreadsheetTitle || `โหลดจาก Google Drive (${sourceFile.name})`,
-          spreadsheetUrl: '',
-          availableSheets:
-            hydrated.availableSheets ||
-            hydrated.categoryResults.map((r) => r.sheetName),
-          categoryResults: hydrated.categoryResults,
-          fetchedAt: sourceFile.modifiedTime || hydrated.updatedAt || new Date().toISOString(),
-        },
-        true
-      );
+      const isExcelSource =
+        sourceFile.mimeType ===
+          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' ||
+        sourceFile.name.toLowerCase().endsWith('.xlsx') ||
+        sourceFile.name.toLowerCase().endsWith('.xls');
+
+      if (isExcelSource && concerts.length > 1) {
+        updateActiveConcert((concert) =>
+          normalizeConcertRecords({
+            ...concert,
+            categories: hydrated.categories,
+            categoryResults: hydrated.categoryResults,
+            expenses: hydrated.expenses,
+            spreadsheetId: 'template-import',
+            spreadsheetTitle:
+              hydrated.spreadsheetTitle || `โหลดจาก Google Drive (${sourceFile.name})`,
+            availableSheets:
+              hydrated.availableSheets ||
+              hydrated.categoryResults.map((r) => r.sheetName),
+            lastSyncedAt:
+              sourceFile.modifiedTime || hydrated.updatedAt || new Date().toISOString(),
+          })
+        );
+      } else if (hydrated.concerts && hydrated.concerts.length > 0) {
+        const cleanConcerts = hydrated.concerts.map(normalizeConcertRecords);
+        setConcerts(cleanConcerts);
+        const nextActiveId =
+          hydrated.activeConcertId &&
+          cleanConcerts.some((c) => c.id === hydrated.activeConcertId)
+            ? hydrated.activeConcertId
+            : cleanConcerts[0].id;
+        setActiveConcertId(nextActiveId);
+      } else {
+        updateActiveConcert((concert) =>
+          normalizeConcertRecords({
+            ...concert,
+            categories: hydrated.categories,
+            categoryResults: hydrated.categoryResults,
+            expenses: hydrated.expenses,
+            spreadsheetId: 'template-import',
+            spreadsheetTitle:
+              hydrated.spreadsheetTitle || `โหลดจาก Google Drive (${sourceFile.name})`,
+            availableSheets:
+              hydrated.availableSheets ||
+              hydrated.categoryResults.map((r) => r.sheetName),
+            lastSyncedAt:
+              sourceFile.modifiedTime || hydrated.updatedAt || new Date().toISOString(),
+          })
+        );
+      }
+
+      setDataError(null);
       setLastDriveFile(sourceFile);
       setDriveError(null);
       setDriveSuccessNotice(
-        `ดึงข้อมูลจาก Google Drive (${sourceFile.name}) เข้าสู่ระบบเรียบร้อยแล้ว`
+        `ดึงข้อมูลจาก Google Drive (${sourceFile.name}) เข้าสู่ระบบเรียบร้อยแล้ว${
+          hydrated.concerts && hydrated.concerts.length > 1 && !isExcelSource
+            ? ` (${hydrated.concerts.length} งานคอนเสิร์ต)`
+            : ''
+        }`
       );
       setPendingQuickRestore(null);
       setIsDriveModalOpen(false);
     },
-    [applyBatchResponse, categories]
+    [categories, concerts.length, updateActiveConcert]
   );
 
   /**
@@ -764,7 +977,7 @@ export default function App() {
   };
 
   /**
-   * 100% Client-Side Instant Excel Template Import
+   * 100% Client-Side Instant Excel Template Import (scoped strictly to the active concert)
    */
   const handleImportTemplateFiles = async (
     targetCategories: CategoryConfig[],
@@ -776,17 +989,28 @@ export default function App() {
     setIsLoadingData(true);
     setDataError(null);
     try {
-      setCategories(targetCategories);
       const res = buildBatchReadResponseFromSheets(
         targetCategories,
         sheets,
-        title || 'นำเข้าจากแม่แบบ Excel (VIP & Standard)',
+        title || `นำเข้าจากแม่แบบ Excel — ${activeConcert.name}`,
         availSheets
       );
-      applyBatchResponse(res, true);
-      if (importedExpenses && importedExpenses.length > 0) {
-        setExpenses(importedExpenses);
-      }
+      updateActiveConcert((concert) =>
+        normalizeConcertRecords({
+          ...concert,
+          categories: targetCategories,
+          spreadsheetId: 'template-import',
+          spreadsheetTitle: res.spreadsheetTitle,
+          spreadsheetUrl: '',
+          availableSheets: res.availableSheets || targetCategories.map((c) => c.sheetName),
+          categoryResults: res.categoryResults,
+          expenses:
+            importedExpenses && importedExpenses.length > 0
+              ? importedExpenses.map((e) => ({ ...e, concertId: concert.id }))
+              : concert.expenses,
+          lastSyncedAt: res.fetchedAt || new Date().toISOString(),
+        })
+      );
     } catch (err: any) {
       setDataError(err?.message || 'เกิดข้อผิดพลาดในการอ่านไฟล์แม่แบบ Excel');
     } finally {
@@ -800,96 +1024,125 @@ export default function App() {
   }, [categories, applyBatchResponse]);
 
   /**
-   * Functional state updates eliminate stale-closure bugs during rapid edits
+   * Functional state updates scoped strictly to activeConcertId
    */
-  const handleUpdateRecord = useCallback((updated: SeatRecord) => {
-    setLastSyncedAt(new Date().toISOString());
-    setCategoryResults((prev) =>
-      prev.map((catRes) => {
-        if (catRes.categoryId !== updated.categoryId) return catRes;
-        return {
-          ...catRes,
-          records: catRes.records.map((r) => (r.id === updated.id ? updated : r)),
-        };
-      })
-    );
-  }, []);
+  const handleUpdateRecord = useCallback(
+    (updated: SeatRecord) => {
+      const stamped: SeatRecord = {
+        ...updated,
+        concertId: activeConcertId,
+        paymentMethod: parsePaymentMethod(updated.paymentMethod),
+      };
+      updateActiveConcert((concert) => ({
+        ...concert,
+        lastSyncedAt: new Date().toISOString(),
+        categoryResults: concert.categoryResults.map((catRes) => {
+          if (catRes.categoryId !== stamped.categoryId) return catRes;
+          return {
+            ...catRes,
+            records: catRes.records.map((r) => (r.id === stamped.id ? stamped : r)),
+          };
+        }),
+      }));
+    },
+    [activeConcertId, updateActiveConcert]
+  );
 
   const handleAddRecord = useCallback(
     (categoryId: string, newRecord: SeatRecord) => {
-      const catConfig = categories.find((c) => c.id === categoryId);
-      setLastSyncedAt(new Date().toISOString());
-      setCategoryResults((prev) => {
-        const exists = prev.some((r) => r.categoryId === categoryId);
-        if (exists) {
-          return prev.map((catRes) => {
-            if (catRes.categoryId !== categoryId) return catRes;
-            if (catRes.records.some((r) => r.id === newRecord.id)) return catRes;
-            return {
-              ...catRes,
-              foundSheet: true,
-              records: [...catRes.records, newRecord],
-            };
-          });
-        }
-        return [
-          ...prev,
-          {
-            categoryId,
-            categoryName: catConfig?.name || categoryId,
-            sheetName: catConfig?.sheetName || categoryId,
-            foundSheet: true,
-            columnMap: resolveColumnMapFromRow(STANDARD_TEMPLATE_HEADERS).columnMap,
-            records: [newRecord],
-          },
-        ];
+      const stamped: SeatRecord = {
+        ...newRecord,
+        concertId: activeConcertId,
+        paymentMethod: parsePaymentMethod(newRecord.paymentMethod),
+      };
+      updateActiveConcert((concert) => {
+        const catConfig = concert.categories.find((c) => c.id === categoryId);
+        const exists = concert.categoryResults.some((r) => r.categoryId === categoryId);
+        const nextResults = exists
+          ? concert.categoryResults.map((catRes) => {
+              if (catRes.categoryId !== categoryId) return catRes;
+              if (catRes.records.some((r) => r.id === stamped.id)) return catRes;
+              return {
+                ...catRes,
+                foundSheet: true,
+                records: [...catRes.records, stamped],
+              };
+            })
+          : [
+              ...concert.categoryResults,
+              {
+                categoryId,
+                categoryName: catConfig?.name || categoryId,
+                sheetName: catConfig?.sheetName || categoryId,
+                foundSheet: true,
+                columnMap: resolveColumnMapFromRow(STANDARD_TEMPLATE_HEADERS).columnMap,
+                records: [stamped],
+              },
+            ];
+        return {
+          ...concert,
+          lastSyncedAt: new Date().toISOString(),
+          categoryResults: nextResults,
+        };
       });
     },
-    [categories]
+    [activeConcertId, updateActiveConcert]
   );
 
   const handleAddMultipleRecords = useCallback(
     (categoryId: string, newRecords: SeatRecord[]) => {
       if (newRecords.length === 0) return;
-      const catConfig = categories.find((c) => c.id === categoryId);
-      setLastSyncedAt(new Date().toISOString());
-      setCategoryResults((prev) => {
-        const exists = prev.some((r) => r.categoryId === categoryId);
-        if (exists) {
-          return prev.map((catRes) => {
-            if (catRes.categoryId !== categoryId) return catRes;
-            return {
-              ...catRes,
-              foundSheet: true,
-              records: [...catRes.records, ...newRecords],
-            };
-          });
-        }
-        return [
-          ...prev,
-          {
-            categoryId,
-            categoryName: catConfig?.name || categoryId,
-            sheetName: catConfig?.sheetName || categoryId,
-            foundSheet: true,
-            columnMap: resolveColumnMapFromRow(STANDARD_TEMPLATE_HEADERS).columnMap,
-            records: newRecords,
-          },
-        ];
+      const stampedRecords = newRecords.map((r) => ({
+        ...r,
+        concertId: activeConcertId,
+        paymentMethod: parsePaymentMethod(r.paymentMethod),
+      }));
+      updateActiveConcert((concert) => {
+        const catConfig = concert.categories.find((c) => c.id === categoryId);
+        const exists = concert.categoryResults.some((r) => r.categoryId === categoryId);
+        const nextResults = exists
+          ? concert.categoryResults.map((catRes) => {
+              if (catRes.categoryId !== categoryId) return catRes;
+              return {
+                ...catRes,
+                foundSheet: true,
+                records: [...catRes.records, ...stampedRecords],
+              };
+            })
+          : [
+              ...concert.categoryResults,
+              {
+                categoryId,
+                categoryName: catConfig?.name || categoryId,
+                sheetName: catConfig?.sheetName || categoryId,
+                foundSheet: true,
+                columnMap: resolveColumnMapFromRow(STANDARD_TEMPLATE_HEADERS).columnMap,
+                records: stampedRecords,
+              },
+            ];
+        return {
+          ...concert,
+          lastSyncedAt: new Date().toISOString(),
+          categoryResults: nextResults,
+        };
       });
     },
-    [categories]
+    [activeConcertId, updateActiveConcert]
   );
 
-  const handleDeleteRecord = useCallback((recordId: string) => {
-    setLastSyncedAt(new Date().toISOString());
-    setCategoryResults((prev) =>
-      prev.map((catRes) => ({
-        ...catRes,
-        records: catRes.records.filter((r) => r.id !== recordId),
-      }))
-    );
-  }, []);
+  const handleDeleteRecord = useCallback(
+    (recordId: string) => {
+      updateActiveConcert((concert) => ({
+        ...concert,
+        lastSyncedAt: new Date().toISOString(),
+        categoryResults: concert.categoryResults.map((catRes) => ({
+          ...catRes,
+          records: catRes.records.filter((r) => r.id !== recordId),
+        })),
+      }));
+    },
+    [updateActiveConcert]
+  );
 
   const handleOpenMoveTableModal = useCallback((seat?: SeatRecord) => {
     setMoveModalSourceSeatId(seat?.id || null);
@@ -898,7 +1151,8 @@ export default function App() {
 
   /**
    * Atomically moves a booking to an empty table OR swaps two booked tables
-   * (supports both same-zone and cross-zone transfers without losing any field).
+   * (supports both same-zone and cross-zone transfers within the active concert without losing any field,
+   * including paymentMethod).
    */
   const handleMoveOrSwapTable = useCallback(
     (
@@ -913,10 +1167,13 @@ export default function App() {
         phone: seat.phone || '',
         transferAmount: seat.transferAmount || 0,
         rawTransferAmount: seat.rawTransferAmount || '',
+        paymentMethod: parsePaymentMethod(seat.paymentMethod),
         transferDate: seat.transferDate || '',
         slipUrl: seat.slipUrl || '',
         slipUrl2: seat.slipUrl2 || '',
+        rawPaidStatus: seat.rawPaidStatus || (seat.isPaid ? 'TRUE' : 'FALSE'),
         isPaid: Boolean(seat.isPaid),
+        isBooked: isActiveBookedSeat(seat),
         isCheckedIn: Boolean(seat.isCheckedIn),
         checkedInAt: seat.checkedInAt || '',
         isTicketCollected: Boolean(seat.isTicketCollected),
@@ -929,10 +1186,13 @@ export default function App() {
         phone: '',
         transferAmount: 0,
         rawTransferAmount: '',
+        paymentMethod: 'transfer',
         transferDate: '',
         slipUrl: '',
         slipUrl2: '',
+        rawPaidStatus: 'FALSE',
         isPaid: false,
+        isBooked: false,
         isCheckedIn: false,
         checkedInAt: '',
         isTicketCollected: false,
@@ -957,8 +1217,8 @@ export default function App() {
         }
       }
 
-      setLastSyncedAt(new Date().toISOString());
-      setCategoryResults((prev) => {
+      updateActiveConcert((concert) => {
+        const prev = concert.categoryResults;
         let sourceRec: SeatRecord | null = null;
         let targetRec: SeatRecord | null = null;
         for (const catRes of prev) {
@@ -967,10 +1227,12 @@ export default function App() {
             if (r.id === targetId) targetRec = r;
           }
         }
-        if (!sourceRec || !targetRec) return prev;
-        if (!sourceRec.isBooked && !targetRec.isBooked) return prev;
+        if (!sourceRec || !targetRec) return concert;
+        const sourceActive = isActiveBookedSeat(sourceRec);
+        const targetActive = isActiveBookedSeat(targetRec);
+        if (!sourceActive && !targetActive) return concert;
 
-        const isSwap = sourceRec.isBooked && targetRec.isBooked;
+        const isSwap = sourceActive && targetActive;
         const isCrossZone = sourceRec.categoryId !== targetRec.categoryId;
         const shouldLogNote = Boolean(options.appendTransferNote);
 
@@ -998,7 +1260,7 @@ export default function App() {
                 )
               : fromTarget.note,
           };
-        } else if (sourceRec.isBooked && !targetRec.isBooked) {
+        } else if (sourceActive && !targetActive) {
           const fromSource = extractBookingPayload(sourceRec);
           nextTargetPayload = {
             ...fromSource,
@@ -1028,80 +1290,104 @@ export default function App() {
         const updatedSource = buildUpdatedSeatRecord(sourceRec, nextSourcePayload);
         const updatedTarget = buildUpdatedSeatRecord(targetRec, nextTargetPayload);
 
-        return prev.map((catRes) => ({
-          ...catRes,
-          records: catRes.records.map((r) => {
-            if (r.id === sourceId) return updatedSource;
-            if (r.id === targetId) return updatedTarget;
-            return r;
-          }),
-        }));
+        return {
+          ...concert,
+          lastSyncedAt: new Date().toISOString(),
+          categoryResults: prev.map((catRes) => ({
+            ...catRes,
+            records: catRes.records.map((r) => {
+              if (r.id === sourceId) return updatedSource;
+              if (r.id === targetId) return updatedTarget;
+              return r;
+            }),
+          })),
+        };
       });
 
       if (snapshotSource && snapshotTarget) {
-        if (snapshotSource.isBooked && snapshotTarget.isBooked) {
+        const snapSrcActive = isActiveBookedSeat(snapshotSource);
+        const snapTgtActive = isActiveBookedSeat(snapshotTarget);
+        if (snapSrcActive && snapTgtActive) {
           setTransferNotice(
             `สลับโต๊ะ ${snapshotSource.tableNumber} (${snapshotSource.fullName || 'จองแล้ว'}) ↔ โต๊ะ ${snapshotTarget.tableNumber} (${snapshotTarget.fullName || 'จองแล้ว'}) เรียบร้อยแล้ว`
           );
-        } else if (snapshotSource.isBooked) {
+        } else if (snapSrcActive) {
           setTransferNotice(
             `ย้ายข้อมูลโต๊ะ ${snapshotSource.tableNumber} (${snapshotSource.fullName || 'จองแล้ว'}) ไปยังโต๊ะ ${snapshotTarget.tableNumber} (${snapshotTarget.categoryName}) เรียบร้อยแล้ว`
           );
-        } else if (snapshotTarget.isBooked) {
+        } else if (snapTgtActive) {
           setTransferNotice(
             `ย้ายข้อมูลโต๊ะ ${snapshotTarget.tableNumber} (${snapshotTarget.fullName || 'จองแล้ว'}) ไปยังโต๊ะ ${snapshotSource.tableNumber} (${snapshotSource.categoryName}) เรียบร้อยแล้ว`
           );
         }
       }
     },
-    [categoryResults]
+    [categoryResults, updateActiveConcert]
   );
 
   const handleAddExpense = useCallback(
     (expenseInput: Omit<ExpenseRecord, 'id' | 'createdAt'>) => {
       const newExp: ExpenseRecord = {
         ...expenseInput,
+        concertId: activeConcertId,
         id: `exp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         createdAt: new Date().toISOString(),
       };
-      setExpenses((prev) => [newExp, ...prev]);
+      updateActiveConcert((concert) => ({
+        ...concert,
+        expenses: [newExp, ...concert.expenses],
+      }));
     },
-    []
+    [activeConcertId, updateActiveConcert]
   );
 
-  const handleUpdateExpense = useCallback((updatedExp: ExpenseRecord) => {
-    setExpenses((prev) =>
-      prev.map((item) => (item.id === updatedExp.id ? updatedExp : item))
-    );
-  }, []);
+  const handleUpdateExpense = useCallback(
+    (updatedExp: ExpenseRecord) => {
+      updateActiveConcert((concert) => ({
+        ...concert,
+        expenses: concert.expenses.map((item) =>
+          item.id === updatedExp.id ? { ...updatedExp, concertId: concert.id } : item
+        ),
+      }));
+    },
+    [updateActiveConcert]
+  );
 
-  const handleDeleteExpense = useCallback((expenseId: string) => {
-    setExpenses((prev) => prev.filter((item) => item.id !== expenseId));
-  }, []);
+  const handleDeleteExpense = useCallback(
+    (expenseId: string) => {
+      updateActiveConcert((concert) => ({
+        ...concert,
+        expenses: concert.expenses.filter((item) => item.id !== expenseId),
+      }));
+    },
+    [updateActiveConcert]
+  );
 
   const handleExportExcel = useCallback(() => {
-    exportCurrentDataToExcel(categories, categoryResults, expenses);
-  }, [categories, categoryResults, expenses]);
+    exportCurrentDataToExcel(categories, categoryResults, expenses, activeConcert.name);
+  }, [categories, categoryResults, expenses, activeConcert.name]);
 
   /**
    * Reconciles categoryResults whenever categories are added, renamed, or deleted in SettingsModal
+   * (scoped strictly to the active concert).
    */
   const handleSaveSettings = (newId: string, newCategories: CategoryConfig[]) => {
-    setCategories(newCategories);
-
     if (newId && newId !== 'template-import') {
-      if (newId !== spreadsheetId) {
-        setSpreadsheetId(newId);
-      } else {
+      updateActiveConcert((concert) => ({
+        ...concert,
+        categories: newCategories,
+        spreadsheetId: newId,
+      }));
+      if (newId === spreadsheetId) {
         loadSheetData(newId, newCategories);
       }
       return;
     }
 
     // Reconcile local template categoryResults with updated categories
-    setCategoryResults((prev) => {
-      const existingById = new Map(prev.map((r) => [r.categoryId, r]));
-      return newCategories.map((cat) => {
+    updateActiveConcert((concert) => {
+      const existingById = new Map(concert.categoryResults.map((r) => [r.categoryId, r]));
+      const reconciledResults = newCategories.map((cat) => {
         const existing = existingById.get(cat.id);
         if (existing) {
           return {
@@ -1124,19 +1410,26 @@ export default function App() {
           records: [],
         };
       });
+
+      return {
+        ...concert,
+        categories: newCategories,
+        categoryResults: reconciledResults,
+        availableSheets: newCategories.map((c) => c.sheetName),
+        lastSyncedAt: new Date().toISOString(),
+      };
     });
-    setAvailableSheets(newCategories.map((c) => c.sheetName));
-    setLastSyncedAt(new Date().toISOString());
   };
 
   const handleResetColors = () => {
-    setCategories((prev) =>
-      prev.map((c) => {
+    updateActiveConcert((concert) => ({
+      ...concert,
+      categories: concert.categories.map((c) => {
         if (c.id === 'vip') return { ...c, colorHex: '#D97706' };
         if (c.id === 'standard') return { ...c, colorHex: '#2563EB' };
         return c;
-      })
-    );
+      }),
+    }));
   };
 
   // Flatten all SeatRecord items strictly belonging to active configured categories
@@ -1188,6 +1481,21 @@ export default function App() {
         }}
         onLoadFromDrive={handleCheckLatestBackupFromDrive}
         onDisconnectDrive={handleDisconnectGoogleDrive}
+      />
+
+      {/* Multi-Event / Concert Selector Bar */}
+      <ConcertSelectorBar
+        concerts={concerts}
+        activeConcert={activeConcert}
+        onSelectConcert={handleSelectConcert}
+        onOpenAddConcert={() => {
+          setEditingConcert(null);
+          setIsConcertModalOpen(true);
+        }}
+        onOpenEditConcert={(concert) => {
+          setEditingConcert(concert);
+          setIsConcertModalOpen(true);
+        }}
       />
 
       {/* Main Content Container */}
@@ -1374,7 +1682,12 @@ export default function App() {
                             <button
                               key={file.id}
                               type="button"
-                              onClick={() => setSpreadsheetId(file.id)}
+                              onClick={() =>
+                                updateActiveConcert((concert) => ({
+                                  ...concert,
+                                  spreadsheetId: file.id,
+                                }))
+                              }
                               className="p-3.5 text-left bg-slate-50 hover:bg-slate-100 border border-slate-200 hover:border-slate-400 rounded-xl transition-all flex items-center justify-between gap-3 cursor-pointer"
                             >
                               <div className="min-w-0 flex-1 space-y-0.5">
@@ -1704,7 +2017,10 @@ export default function App() {
                     type="button"
                     onClick={() => {
                       setDataError(null);
-                      setSpreadsheetId('');
+                      updateActiveConcert((concert) => ({
+                        ...concert,
+                        spreadsheetId: '',
+                      }));
                     }}
                     className="px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer"
                   >
@@ -1756,9 +2072,10 @@ export default function App() {
               </div>
             )}
 
-            {/* Active View Content */}
+            {/* Active View Content (strictly scoped to activeConcert) */}
             {activeTab === 'lookup' && (
               <LookupView
+                key={`lookup-${activeConcert.id}`}
                 records={allRecords}
                 categories={categories}
                 isLoading={isLoadingData}
@@ -1775,11 +2092,13 @@ export default function App() {
                 onAddRecord={handleAddRecord}
                 onAddMultipleRecords={handleAddMultipleRecords}
                 onRequestMoveTable={handleOpenMoveTableModal}
+                concertDefaultPrice={activeConcert.defaultPrice}
               />
             )}
 
             {activeTab === 'dashboard' && (
               <DashboardView
+                key={`dashboard-${activeConcert.id}`}
                 records={allRecords}
                 categories={categories}
                 categoryResults={categoryResults}
@@ -1804,11 +2123,15 @@ export default function App() {
                 onAddRecord={handleAddRecord}
                 onAddMultipleRecords={handleAddMultipleRecords}
                 onRequestMoveTable={handleOpenMoveTableModal}
+                concertName={activeConcert.name}
+                concertEventDate={activeConcert.eventDate}
+                concertDefaultPrice={activeConcert.defaultPrice}
               />
             )}
 
             {activeTab === 'seatmap' && (
               <SeatMapView
+                key={`seatmap-${activeConcert.id}`}
                 records={allRecords}
                 categories={categories}
                 initialCategoryFilter={seatMapCategoryFilter}
@@ -1817,11 +2140,13 @@ export default function App() {
                 onAddRecord={handleAddRecord}
                 onAddMultipleRecords={handleAddMultipleRecords}
                 onRequestMoveTable={handleOpenMoveTableModal}
+                concertDefaultPrice={activeConcert.defaultPrice}
               />
             )}
 
             {activeTab === 'backoffice' && (
               <BackOfficeView
+                key={`backoffice-${activeConcert.id}`}
                 records={allRecords}
                 categories={categories}
                 expenses={expenses}
@@ -1845,6 +2170,7 @@ export default function App() {
                 onDisconnectGoogleDrive={handleDisconnectGoogleDrive}
                 onQuickSaveToDrive={handleQuickSaveToGoogleDrive}
                 onLoadFromDrive={handleCheckLatestBackupFromDrive}
+                concertDefaultPrice={activeConcert.defaultPrice}
               />
             )}
           </>
@@ -1923,6 +2249,9 @@ export default function App() {
         expenses={expenses}
         spreadsheetTitle={spreadsheetTitle}
         availableSheets={availableSheets}
+        concerts={concerts}
+        activeConcertId={activeConcertId}
+        activeConcertName={activeConcert.name}
         connectionState={driveConnection}
         lastUploadedFile={lastDriveFile}
         onUploadSuccess={(file) => {
@@ -1943,6 +2272,19 @@ export default function App() {
           setIsMoveModalOpen(false);
           setMoveModalSourceSeatId(null);
         }}
+      />
+
+      {/* Create / Edit / Delete Concert Modal */}
+      <ConcertModal
+        isOpen={isConcertModalOpen}
+        editingConcert={editingConcert}
+        canDelete={concerts.length > 1}
+        onClose={() => {
+          setIsConcertModalOpen(false);
+          setEditingConcert(null);
+        }}
+        onSubmit={handleSubmitConcert}
+        onDelete={handleDeleteConcert}
       />
     </div>
   );

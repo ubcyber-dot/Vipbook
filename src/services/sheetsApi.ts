@@ -1,6 +1,7 @@
 import {
   CategoryConfig,
   CategorySheetResult,
+  ConcertEvent,
   DriveFilterMode,
   ExpenseRecord,
   SpreadsheetFileItem,
@@ -34,6 +35,8 @@ export interface CloudSystemState {
   spreadsheetTitle: string;
   availableSheets: string[];
   updatedAt: string;
+  concerts?: ConcertEvent[];
+  activeConcertId?: string;
 }
 
 export interface CloudStateReadResponse {

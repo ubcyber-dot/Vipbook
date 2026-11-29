@@ -1,3 +1,5 @@
+export type PaymentMethod = 'transfer' | 'cash';
+
 export interface CategoryConfig {
   id: string;
   name: string;
@@ -20,12 +22,14 @@ export interface SheetColumnMap {
   ticketCollectedAtIdx?: number;
   noteIdx?: number;
   slipUrl2Idx?: number;
+  paymentMethodIdx?: number;
   headers: string[];
   matchedByHeader: boolean;
 }
 
 export interface SeatRecord {
   id: string;
+  concertId?: string;
   rowNumber: number;
   categoryId: string;
   categoryName: string;
@@ -38,6 +42,7 @@ export interface SeatRecord {
   transferAmount: number;
   rawTransferAmount: string;
   transferDate: string;
+  paymentMethod?: PaymentMethod;
   slipUrl: string;
   slipUrl2?: string;
   rawPaidStatus: string;
@@ -102,6 +107,12 @@ export interface CategorySummaryStats {
   ticketCollectedSeats: number;
   unticketedSeats: number;
   totalTransferAmount: number;
+  cashAmount: number;
+  transferMethodAmount: number;
+  paidCashAmount: number;
+  paidTransferAmount: number;
+  cashSeats: number;
+  transferSeats: number;
 }
 
 export interface OverallDashboardStats {
@@ -119,6 +130,12 @@ export interface OverallDashboardStats {
   totalTransferAmount: number;
   vipTransferAmount: number;
   standardTransferAmount: number;
+  cashAmount: number;
+  transferMethodAmount: number;
+  paidCashAmount: number;
+  paidTransferAmount: number;
+  cashSeats: number;
+  transferSeats: number;
   byCategory: CategorySummaryStats[];
 }
 
@@ -132,6 +149,7 @@ export type ExpenseCategoryId =
 
 export interface ExpenseRecord {
   id: string;
+  concertId?: string;
   title: string;
   category: ExpenseCategoryId;
   categoryLabel: string;
@@ -139,6 +157,23 @@ export interface ExpenseRecord {
   expenseDate: string;
   payeeOrNote: string;
   receiptUrl: string;
+  createdAt: string;
+}
+
+export interface ConcertEvent {
+  id: string;
+  name: string;
+  eventDate: string;
+  notes?: string;
+  defaultPrice?: number;
+  categories: CategoryConfig[];
+  categoryResults: CategorySheetResult[];
+  expenses: ExpenseRecord[];
+  spreadsheetId: string;
+  spreadsheetTitle: string;
+  spreadsheetUrl?: string;
+  availableSheets: string[];
+  lastSyncedAt: string | null;
   createdAt: string;
 }
 

@@ -2,8 +2,10 @@ import * as XLSX from 'xlsx';
 import {
   CategoryConfig,
   CategorySheetResult,
+  ConcertEvent,
   ExpenseCategoryId,
   ExpenseRecord,
+  PaymentMethod,
   SeatRecord,
   SheetColumnMap,
 } from '../types/booking';
@@ -13,6 +15,36 @@ import {
   TemplateSheetPayload,
 } from '../services/sheetsApi';
 import { sanitizeSafeUrl } from './media';
+import {
+  getTodayThaiDateString,
+  isCancelledStatusText,
+  isExplicitActiveBookingStatusText,
+  stripTablePrefix,
+  toArabicDigits,
+} from './dateAndTable';
+
+export const DEFAULT_CONCERT_ID = 'concert-default';
+export const DEFAULT_CONCERT_NAME = 'งานคอนเสิร์ตหลัก (เริ่มต้น)';
+
+export function parsePaymentMethod(raw: unknown): PaymentMethod {
+  const norm = String(raw ?? '')
+    .trim()
+    .toLowerCase();
+  if (!norm) return 'transfer';
+  if (
+    norm === 'cash' ||
+    norm === 'สด' ||
+    norm.includes('เงินสด') ||
+    norm.includes('cash')
+  ) {
+    return 'cash';
+  }
+  return 'transfer';
+}
+
+export function getPaymentMethodLabel(method?: PaymentMethod): string {
+  return method === 'cash' ? 'เงินสด' : 'เงินโอน';
+}
 
 export const STANDARD_TEMPLATE_HEADERS = [
   'เลขโต๊ะ',
@@ -100,21 +132,20 @@ export function normalizeHeader(text: string): string {
 }
 
 /**
- * Normalize table number for exact search (removes spaces, uppercases)
+ * Normalize table number for exact search (converts Thai digits, removes spaces, uppercases)
  */
 export function normalizeTableNo(raw: string): string {
-  return String(raw || '')
+  return toArabicDigits(String(raw || ''))
     .trim()
     .replace(/\s+/g, '')
     .toUpperCase();
 }
 
 /**
- * Compact table number (removes hyphens/underscores/spaces) for secondary resilient matching
+ * Compact table number (strips prefixes/hyphens/underscores/spaces) for secondary resilient matching
  */
 export function compactTableNo(raw: string): string {
-  return String(raw || '')
-    .trim()
+  return stripTablePrefix(String(raw || ''))
     .replace(/[\s\-_]+/g, '')
     .toUpperCase();
 }
@@ -237,18 +268,18 @@ export function evaluateTicketCollectedStatus(rawVal: unknown): boolean {
 }
 
 /**
- * Parse numeric transfer amount safely (handles commas, "บาท", "฿", spaces)
+ * Parse numeric transfer amount safely (handles Thai digits, commas, "บาท", "฿", spaces)
  */
 export function parseTransferAmount(rawAmount: unknown): number {
   if (typeof rawAmount === 'number') {
-    return Number.isFinite(rawAmount) ? rawAmount : 0;
+    return Number.isFinite(rawAmount) ? Math.max(0, rawAmount) : 0;
   }
-  const cleaned = String(rawAmount ?? '')
+  const cleaned = toArabicDigits(String(rawAmount ?? ''))
     .replace(/[,฿\s]|บาท|thb/gi, '')
     .trim();
   if (!cleaned) return 0;
   const parsed = Number(cleaned);
-  return Number.isFinite(parsed) ? parsed : 0;
+  return Number.isFinite(parsed) ? Math.max(0, parsed) : 0;
 }
 
 /**
@@ -393,6 +424,20 @@ export function resolveColumnMapFromRow(headerRow: string[]): {
     ],
     12
   );
+  const colN = findIndexByAliases(
+    [
+      'วิธีชำระเงิน',
+      'ช่องทางชำระเงิน',
+      'ช่องทางชำระ',
+      'ประเภทการชำระ',
+      'รูปแบบการชำระ',
+      'ชำระด้วย',
+      'paymentmethod',
+      'payment',
+      'method',
+    ],
+    13
+  );
 
   const matches = [colA, colB, colC, colD, colE, colF, colG].filter((c) => c.matched).length;
 
@@ -411,6 +456,7 @@ export function resolveColumnMapFromRow(headerRow: string[]): {
       ticketCollectedAtIdx: colK.matched ? colK.idx : 10,
       noteIdx: colL.matched ? colL.idx : 11,
       slipUrl2Idx: colM.matched ? colM.idx : 12,
+      paymentMethodIdx: colN.matched ? colN.idx : 13,
       headers: headerRow.map((h) => String(h ?? '').replace(/^\uFEFF/, '').trim()),
       matchedByHeader: matches > 0,
     },
@@ -541,6 +587,10 @@ export function parseSheetRowsToCategoryResult(
         : '';
     const note = rawNote === '-' ? '' : rawNote;
 
+    const rawPaymentMethod =
+      columnMap.paymentMethodIdx !== undefined ? row[columnMap.paymentMethodIdx] : '';
+    const paymentMethod = parsePaymentMethod(rawPaymentMethod);
+
     // Skip completely blank rows
     if (
       !rawTableNo &&
@@ -567,16 +617,27 @@ export function parseSheetRowsToCategoryResult(
 
     const hasCustomerName =
       Boolean(fullName) &&
-      !['-', 'ว่าง', 'ไม่มี', 'empty', 'available'].includes(fullName.toLowerCase());
+      !['-', '--', 'ว่าง', 'ไม่มี', 'empty', 'available', 'none', 'n/a'].includes(
+        fullName.toLowerCase()
+      );
+    const cleanTransferDate =
+      transferDate && !['-', '--', 'n/a', 'none'].includes(transferDate.toLowerCase())
+        ? transferDate
+        : '';
+    const isCancelled =
+      isCancelledStatusText(rawPaidStatus) || isCancelledStatusText(fullName);
     const hasBookingData =
-      hasCustomerName ||
-      Boolean(phone && phone !== '-') ||
-      transferAmount > 0 ||
-      Boolean(slipUrl) ||
-      Boolean(slipUrl2) ||
-      isPaid ||
-      isCheckedIn ||
-      isTicketCollected;
+      !isCancelled &&
+      (hasCustomerName ||
+        Boolean(phone && phone !== '-') ||
+        transferAmount > 0 ||
+        Boolean(cleanTransferDate) ||
+        Boolean(slipUrl) ||
+        Boolean(slipUrl2) ||
+        isPaid ||
+        isCheckedIn ||
+        isTicketCollected ||
+        isExplicitActiveBookingStatusText(rawPaidStatus));
 
     records.push({
       id: `${cat.id}-row-${r + 1}-${normalizedTableNumber}`,
@@ -590,12 +651,13 @@ export function parseSheetRowsToCategoryResult(
       fullName: hasCustomerName ? fullName : '',
       phone: phone === '-' ? '' : phone,
       transferAmount,
-      rawTransferAmount,
-      transferDate: transferDate === '-' ? '' : transferDate,
+      rawTransferAmount: transferAmount > 0 ? String(transferAmount) : '',
+      transferDate: cleanTransferDate,
+      paymentMethod,
       slipUrl,
       slipUrl2,
       rawPaidStatus,
-      isPaid,
+      isPaid: isCancelled ? false : isPaid,
       isBooked: hasBookingData,
       isCheckedIn,
       checkedInAt: checkedInAt === '-' ? '' : checkedInAt,
@@ -718,16 +780,43 @@ export function buildUpdatedSeatRecord(
   const fullName = String(merged.fullName ?? '').trim();
   const phone = String(merged.phone ?? '').trim();
   const transferAmount =
-    typeof patch.transferAmount === 'number'
+    typeof patch.transferAmount === 'number' && Number.isFinite(patch.transferAmount)
       ? Math.max(0, patch.transferAmount)
-      : parseTransferAmount(merged.rawTransferAmount ?? merged.transferAmount);
-  const rawTransferAmount =
-    transferAmount > 0 ? String(transferAmount) : String(merged.rawTransferAmount ?? '').trim();
-  const transferDate = String(merged.transferDate ?? '').trim();
+      : parseTransferAmount(
+          patch.rawTransferAmount !== undefined
+            ? patch.rawTransferAmount
+            : merged.transferAmount !== undefined
+            ? merged.transferAmount
+            : merged.rawTransferAmount
+        );
+  const rawTransferAmount = transferAmount > 0 ? String(transferAmount) : '';
+  const rawTransferDate = String(merged.transferDate ?? '').trim();
+  const transferDate =
+    rawTransferDate && !['-', '--', 'n/a', 'none'].includes(rawTransferDate.toLowerCase())
+      ? rawTransferDate
+      : '';
   const slipUrl = String(merged.slipUrl ?? '').trim();
   const slipUrl2 = String(merged.slipUrl2 ?? '').trim();
   const isPaid = Boolean(merged.isPaid);
-  const rawPaidStatus = isPaid ? 'TRUE' : 'FALSE';
+
+  const incomingRawStatus = String(merged.rawPaidStatus ?? '').trim();
+  let rawPaidStatus: string;
+  if (patch.isBooked === false) {
+    rawPaidStatus = 'FALSE';
+  } else if (isPaid) {
+    rawPaidStatus = 'TRUE';
+  } else if (patch.rawPaidStatus !== undefined) {
+    rawPaidStatus = String(patch.rawPaidStatus).trim() || 'FALSE';
+  } else if (
+    incomingRawStatus &&
+    !['true', 'false'].includes(incomingRawStatus.toLowerCase())
+  ) {
+    // Preserve descriptive non-paid status labels such as "มัดจำ", "จองแล้ว", "ยกเลิก"
+    rawPaidStatus = incomingRawStatus;
+  } else {
+    rawPaidStatus = 'FALSE';
+  }
+
   const isCheckedIn = Boolean(merged.isCheckedIn);
   const checkedInAt = isCheckedIn ? String(merged.checkedInAt ?? '').trim() : '';
   const isTicketCollected = Boolean(merged.isTicketCollected);
@@ -739,16 +828,30 @@ export function buildUpdatedSeatRecord(
 
   const hasCustomerName =
     Boolean(fullName) &&
-    !['-', 'ว่าง', 'ไม่มี', 'empty', 'available'].includes(fullName.toLowerCase());
-  const isBooked =
+    !['-', '--', 'ว่าง', 'ไม่มี', 'empty', 'available', 'none', 'n/a'].includes(
+      fullName.toLowerCase()
+    );
+  const isCancelled =
+    isCancelledStatusText(rawPaidStatus) || isCancelledStatusText(fullName);
+
+  const hasActiveSignal =
     hasCustomerName ||
     Boolean(phone && phone !== '-') ||
     transferAmount > 0 ||
+    Boolean(transferDate) ||
     Boolean(slipUrl) ||
     Boolean(slipUrl2) ||
     isPaid ||
     isCheckedIn ||
-    isTicketCollected;
+    isTicketCollected ||
+    isExplicitActiveBookingStatusText(rawPaidStatus);
+
+  const isBooked =
+    patch.isBooked === false || isCancelled
+      ? false
+      : hasActiveSignal || Boolean(patch.isBooked === true || merged.isBooked);
+
+  const paymentMethod: PaymentMethod = parsePaymentMethod(merged.paymentMethod);
 
   return {
     ...merged,
@@ -759,11 +862,12 @@ export function buildUpdatedSeatRecord(
     phone: phone === '-' ? '' : phone,
     transferAmount,
     rawTransferAmount,
-    transferDate: transferDate === '-' ? '' : transferDate,
+    transferDate,
+    paymentMethod,
     slipUrl,
     slipUrl2,
     rawPaidStatus,
-    isPaid,
+    isPaid: isCancelled ? false : isPaid,
     isBooked,
     isCheckedIn,
     checkedInAt,
@@ -844,7 +948,8 @@ export function downloadExcelTemplate(categories: CategoryConfig[]) {
 export function buildCurrentDataWorkbook(
   categories: CategoryConfig[],
   categoryResults: CategorySheetResult[],
-  expenses: ExpenseRecord[]
+  expenses: ExpenseRecord[],
+  concertName?: string
 ): XLSX.WorkBook {
   const wb = XLSX.utils.book_new();
   const usedNames = new Set<string>();
@@ -876,6 +981,7 @@ export function buildCurrentDataWorkbook(
         'เวลารับบัตร',
         'หมายเหตุ',
         'ลิ้งค์สลีป 2',
+        'วิธีชำระเงิน',
       ],
     ];
     for (const r of records) {
@@ -894,6 +1000,7 @@ export function buildCurrentDataWorkbook(
         r.ticketCollectedAt || '',
         r.note || '',
         r.slipUrl2 && !r.slipUrl2.startsWith('data:') ? r.slipUrl2 : r.slipUrl2 ? '[แนบรูปสลิป 2 ในระบบ]' : '',
+        getPaymentMethodLabel(r.paymentMethod),
       ]);
     }
 
@@ -912,6 +1019,7 @@ export function buildCurrentDataWorkbook(
       { wch: 20 },
       { wch: 32 },
       { wch: 36 },
+      { wch: 16 },
     ];
     XLSX.utils.book_append_sheet(wb, ws, finalName);
   }
@@ -945,26 +1053,40 @@ export function buildCurrentDataWorkbook(
 
   // Sheet: สรุปงบการเงิน (Financial Summary)
   const allRecords = categoryResults.flatMap((r) => r.records || []);
-  const paidRevenue = allRecords
-    .filter((r) => r.isPaid)
+  const cashTotalRevenue = allRecords
+    .filter((r) => r.paymentMethod === 'cash')
     .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
-  const unpaidRevenue = allRecords
-    .filter((r) => !r.isPaid)
+  const cashPaidRevenue = allRecords
+    .filter((r) => r.paymentMethod === 'cash' && r.isPaid)
     .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
-  const totalRevenue = paidRevenue + unpaidRevenue;
+  const transferTotalRevenue = allRecords
+    .filter((r) => r.paymentMethod !== 'cash')
+    .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
+  const transferPaidRevenue = allRecords
+    .filter((r) => r.paymentMethod !== 'cash' && r.isPaid)
+    .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
+
+  const paidRevenue = cashPaidRevenue + transferPaidRevenue;
+  const totalRevenue = cashTotalRevenue + transferTotalRevenue;
+  const unpaidRevenue = Math.max(0, totalRevenue - paidRevenue);
   const totalExpenses = expenses.reduce((sum, e) => sum + (e.amount || 0), 0);
   const netProfitPaid = paidRevenue - totalExpenses;
 
   const summaryRows: (string | number)[][] = [
     ['รายการสรุปงบการเงิน', 'จำนวนเงิน (บาท)'],
-    ['รายรับที่ยืนยันชำระแล้ว (โอนแล้ว = TRUE)', paidRevenue],
-    ['ยอดโอนที่รอยืนยันการชำระ (โอนแล้ว = FALSE)', unpaidRevenue],
-    ['ยอดโอนรวมทั้งหมดทุกโซน', totalRevenue],
+    ...(concertName ? [['ชื่องานคอนเสิร์ต / อีเวนต์', concertName]] : []),
+    ['ยอดเงินโอนทั้งหมด (Bank Transfer)', transferTotalRevenue],
+    ['  • เงินโอนที่ยืนยันชำระแล้ว', transferPaidRevenue],
+    ['ยอดเงินสดทั้งหมด (Cash)', cashTotalRevenue],
+    ['  • เงินสดที่ยืนยันชำระแล้ว', cashPaidRevenue],
+    ['รายรับที่ยืนยันชำระแล้วรวม (เงินโอน + เงินสด)', paidRevenue],
+    ['ยอดที่รอยืนยันการชำระรวม', unpaidRevenue],
+    ['ยอดรวมทั้งหมดทุกโซน (เงินโอน + เงินสด)', totalRevenue],
     ['รายจ่ายรวมทั้งหมด', totalExpenses],
     ['คงเหลือสุทธิ / กำไรสุทธิ (รายรับชำระแล้ว - รายจ่ายรวม)', netProfitPaid],
   ];
   const sumWs = XLSX.utils.aoa_to_sheet(summaryRows);
-  sumWs['!cols'] = [{ wch: 48 }, { wch: 22 }];
+  sumWs['!cols'] = [{ wch: 52 }, { wch: 24 }];
   XLSX.utils.book_append_sheet(wb, sumWs, 'สรุปงบการเงิน');
 
   return wb;
@@ -976,9 +1098,10 @@ export function buildCurrentDataWorkbook(
 export function generateCurrentDataExcelBytes(
   categories: CategoryConfig[],
   categoryResults: CategorySheetResult[],
-  expenses: ExpenseRecord[]
+  expenses: ExpenseRecord[],
+  concertName?: string
 ): Uint8Array {
-  const wb = buildCurrentDataWorkbook(categories, categoryResults, expenses);
+  const wb = buildCurrentDataWorkbook(categories, categoryResults, expenses, concertName);
   const arrayBuffer = XLSX.write(wb, {
     bookType: 'xlsx',
     type: 'array',
@@ -994,9 +1117,10 @@ export function exportCurrentDataToExcel(
   categories: CategoryConfig[],
   categoryResults: CategorySheetResult[],
   expenses: ExpenseRecord[],
-  fileName = 'Seat_Bookings_And_Expenses_Updated.xlsx'
+  fileName = 'Seat_Bookings_And_Expenses_Updated.xlsx',
+  concertName?: string
 ) {
-  const wb = buildCurrentDataWorkbook(categories, categoryResults, expenses);
+  const wb = buildCurrentDataWorkbook(categories, categoryResults, expenses, concertName);
   XLSX.writeFile(wb, fileName);
 }
 
@@ -1194,30 +1318,84 @@ const FALLBACK_DEFAULT_CATEGORIES: CategoryConfig[] = [
 ];
 
 /**
- * Strictly validates and sanitizes a JSON backup payload loaded from Google Drive
- * so malformed, partial, or empty fields never crash the UI.
+ * Creates a fresh ConcertEvent with either the default VIP/Standard layout or empty zones.
  */
-export function validateAndHydrateCloudState(
-  raw: unknown,
-  fallbackCategories: CategoryConfig[] = FALLBACK_DEFAULT_CATEGORIES
-): CloudSystemState {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new Error(
-      'รูปแบบไฟล์สำรอง JSON ไม่ถูกต้อง (ข้อมูลต้องเป็นออบเจ็กต์ JSON ของระบบจองโต๊ะ)'
-    );
+export function createConcertEvent(options: {
+  id?: string;
+  name: string;
+  eventDate?: string;
+  notes?: string;
+  defaultPrice?: number;
+  categories?: CategoryConfig[];
+  useEmptyLayout?: boolean;
+}): ConcertEvent {
+  const concertId = options.id || `concert-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const categories = (options.categories && options.categories.length > 0
+    ? options.categories
+    : FALLBACK_DEFAULT_CATEGORIES
+  ).map((c) => ({ ...c }));
+
+  const defaultColMap = resolveColumnMapFromRow(STANDARD_TEMPLATE_HEADERS).columnMap;
+  let categoryResults: CategorySheetResult[];
+  let availableSheets = categories.map((c) => c.sheetName);
+  let spreadsheetTitle = options.name.trim() || DEFAULT_CONCERT_NAME;
+
+  if (options.useEmptyLayout) {
+    categoryResults = categories.map((cat) => ({
+      categoryId: cat.id,
+      categoryName: cat.name,
+      sheetName: cat.sheetName,
+      foundSheet: true,
+      columnMap: defaultColMap,
+      records: [],
+    }));
+  } else {
+    const initial = createInitialTemplateResponse(categories);
+    categoryResults = initial.categoryResults.map((catRes) => ({
+      ...catRes,
+      records: catRes.records.map((rec) => ({
+        ...rec,
+        concertId,
+        paymentMethod: rec.paymentMethod === 'cash' ? 'cash' : 'transfer',
+      })),
+    }));
+    availableSheets = initial.availableSheets;
   }
 
-  const obj = raw as Record<string, unknown>;
-  const hasCategoryResults = Array.isArray(obj.categoryResults);
-  const hasCategories = Array.isArray(obj.categories);
-  const hasExpenses = Array.isArray(obj.expenses);
+  return {
+    id: concertId,
+    name: options.name.trim() || DEFAULT_CONCERT_NAME,
+    eventDate: (options.eventDate ?? '').trim() || getTodayThaiDateString(),
+    notes: (options.notes ?? '').trim(),
+    defaultPrice:
+      typeof options.defaultPrice === 'number' && Number.isFinite(options.defaultPrice) && options.defaultPrice > 0
+        ? options.defaultPrice
+        : undefined,
+    categories,
+    categoryResults,
+    expenses: [],
+    spreadsheetId: 'template-import',
+    spreadsheetTitle,
+    availableSheets,
+    lastSyncedAt: new Date().toISOString(),
+    createdAt: new Date().toISOString(),
+  };
+}
 
-  if (!hasCategoryResults && !hasCategories && !hasExpenses) {
-    throw new Error(
-      'ไฟล์ JSON นี้ไม่ตรงกับโครงสร้างข้อมูลของระบบจองโต๊ะ (ไม่พบ categoryResults, categories หรือ expenses)'
-    );
-  }
-
+/**
+ * Sanitizes a single concert payload (used both for legacy single-concert backups and per-concert entries).
+ */
+function sanitizeSingleConcertData(
+  obj: Record<string, unknown>,
+  fallbackCategories: CategoryConfig[],
+  concertId: string
+): {
+  categories: CategoryConfig[];
+  categoryResults: CategorySheetResult[];
+  expenses: ExpenseRecord[];
+  spreadsheetTitle: string;
+  availableSheets: string[];
+} {
   // 1. Validate & sanitize categories
   const rawCats = Array.isArray(obj.categories) ? obj.categories : [];
   const seenCatIds = new Set<string>();
@@ -1254,19 +1432,37 @@ export function validateAndHydrateCloudState(
   // 2. Validate & sanitize categoryResults & every SeatRecord
   const rawResults = Array.isArray(obj.categoryResults) ? obj.categoryResults : [];
   const rawResultByCatId = new Map<string, Record<string, unknown>>();
+  const rawResultByLowerId = new Map<string, Record<string, unknown>>();
+  const rawResultByNameOrSheet = new Map<string, Record<string, unknown>>();
+
   for (const item of rawResults) {
     if (item && typeof item === 'object') {
       const recObj = item as Record<string, unknown>;
       const catId = String(recObj.categoryId ?? '').trim();
+      const catName = String(recObj.categoryName ?? '').trim().toLowerCase();
+      const sheetName = String(recObj.sheetName ?? '').trim().toLowerCase();
       if (catId && !rawResultByCatId.has(catId)) {
         rawResultByCatId.set(catId, recObj);
+      }
+      if (catId && !rawResultByLowerId.has(catId.toLowerCase())) {
+        rawResultByLowerId.set(catId.toLowerCase(), recObj);
+      }
+      if (catName && !rawResultByNameOrSheet.has(catName)) {
+        rawResultByNameOrSheet.set(catName, recObj);
+      }
+      if (sheetName && !rawResultByNameOrSheet.has(sheetName)) {
+        rawResultByNameOrSheet.set(sheetName, recObj);
       }
     }
   }
 
   const defaultColMap = resolveColumnMapFromRow(STANDARD_TEMPLATE_HEADERS).columnMap;
   const sanitizedCategoryResults: CategorySheetResult[] = finalCategories.map((cat) => {
-    const rawCatRes = rawResultByCatId.get(cat.id);
+    const rawCatRes =
+      rawResultByCatId.get(cat.id) ||
+      rawResultByLowerId.get(cat.id.toLowerCase()) ||
+      rawResultByNameOrSheet.get(cat.name.trim().toLowerCase()) ||
+      rawResultByNameOrSheet.get(cat.sheetName.trim().toLowerCase());
     const rawRecords = Array.isArray(rawCatRes?.records) ? rawCatRes.records : [];
     const seenRecIds = new Set<string>();
     const cleanRecords: SeatRecord[] = [];
@@ -1300,9 +1496,12 @@ export function validateAndHydrateCloudState(
         typeof r.isTicketCollected === 'boolean'
           ? r.isTicketCollected
           : evaluateTicketCollectedStatus(r.isTicketCollected);
+      const originalRawPaidStatus = String(r.rawPaidStatus ?? '').trim();
+      const paymentMethod = parsePaymentMethod(r.paymentMethod);
 
       const baseRecord: SeatRecord = {
         id: recId,
+        concertId,
         rowNumber: Number.isFinite(Number(r.rowNumber))
           ? Math.max(1, Math.floor(Number(r.rowNumber)))
           : idx + 2,
@@ -1315,16 +1514,12 @@ export function validateAndHydrateCloudState(
         fullName: String(r.fullName ?? '').trim(),
         phone: String(r.phone ?? '').trim(),
         transferAmount: parsedAmount,
-        rawTransferAmount:
-          r.rawTransferAmount !== undefined
-            ? String(r.rawTransferAmount)
-            : parsedAmount > 0
-            ? String(parsedAmount)
-            : '',
+        rawTransferAmount: parsedAmount > 0 ? String(parsedAmount) : '',
         transferDate: String(r.transferDate ?? '').trim(),
+        paymentMethod,
         slipUrl: sanitizeSafeUrl(String(r.slipUrl ?? '')),
         slipUrl2: sanitizeSafeUrl(String(r.slipUrl2 ?? '')),
-        rawPaidStatus: isPaid ? 'TRUE' : 'FALSE',
+        rawPaidStatus: originalRawPaidStatus || (isPaid ? 'TRUE' : 'FALSE'),
         isPaid,
         isBooked: Boolean(r.isBooked),
         isCheckedIn,
@@ -1334,7 +1529,7 @@ export function validateAndHydrateCloudState(
         note: String(r.note ?? '').trim(),
       };
 
-      cleanRecords.push(buildUpdatedSeatRecord(baseRecord, {}));
+      cleanRecords.push(buildUpdatedSeatRecord(baseRecord, { concertId, paymentMethod }));
     }
 
     return {
@@ -1377,6 +1572,7 @@ export function validateAndHydrateCloudState(
 
     sanitizedExpenses.push({
       id: expId,
+      concertId,
       expenseDate: String(e.expenseDate ?? '').trim() || new Date().toLocaleDateString('th-TH'),
       title: title || `รายการค่าใช้จ่ายที่ ${idx + 1}`,
       category: resolvedCat.id,
@@ -1395,17 +1591,143 @@ export function validateAndHydrateCloudState(
     ? obj.availableSheets.map((s) => String(s ?? '').trim()).filter(Boolean)
     : finalCategories.map((c) => c.sheetName);
 
+  const spreadsheetTitle =
+    String(obj.spreadsheetTitle ?? '').trim() || 'ข้อมูลระบบจองโต๊ะ VIP & Standard';
+
   return {
     categories: finalCategories,
     categoryResults: sanitizedCategoryResults,
     expenses: sanitizedExpenses,
-    spreadsheetTitle:
-      String(obj.spreadsheetTitle ?? '').trim() || 'ข้อมูลระบบจองโต๊ะ VIP & Standard',
+    spreadsheetTitle,
     availableSheets,
-    updatedAt:
-      typeof obj.updatedAt === 'string' && obj.updatedAt.trim()
-        ? obj.updatedAt
-        : new Date().toISOString(),
+  };
+}
+
+/**
+ * Strictly validates and sanitizes a JSON backup payload loaded from Google Drive
+ * (both new multi-concert backups and legacy single-event backups)
+ * so malformed, partial, or empty fields never crash the UI.
+ */
+export function validateAndHydrateCloudState(
+  raw: unknown,
+  fallbackCategories: CategoryConfig[] = FALLBACK_DEFAULT_CATEGORIES
+): CloudSystemState {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(
+      'รูปแบบไฟล์สำรอง JSON ไม่ถูกต้อง (ข้อมูลต้องเป็นออบเจ็กต์ JSON ของระบบจองโต๊ะ)'
+    );
+  }
+
+  const obj = raw as Record<string, unknown>;
+  const hasConcerts = Array.isArray(obj.concerts) && obj.concerts.length > 0;
+  const hasCategoryResults = Array.isArray(obj.categoryResults);
+  const hasCategories = Array.isArray(obj.categories);
+  const hasExpenses = Array.isArray(obj.expenses);
+
+  if (!hasConcerts && !hasCategoryResults && !hasCategories && !hasExpenses) {
+    throw new Error(
+      'ไฟล์ JSON นี้ไม่ตรงกับโครงสร้างข้อมูลของระบบจองโต๊ะ (ไม่พบ concerts, categoryResults, categories หรือ expenses)'
+    );
+  }
+
+  const updatedAt =
+    typeof obj.updatedAt === 'string' && obj.updatedAt.trim()
+      ? obj.updatedAt
+      : new Date().toISOString();
+
+  // Multi-concert payload
+  if (hasConcerts) {
+    const rawConcerts = obj.concerts as unknown[];
+    const seenConcertIds = new Set<string>();
+    const hydratedConcerts: ConcertEvent[] = [];
+
+    for (let i = 0; i < rawConcerts.length; i++) {
+      const cItem = rawConcerts[i];
+      if (!cItem || typeof cItem !== 'object') continue;
+      const cObj = cItem as Record<string, unknown>;
+      let cId = String(cObj.id ?? '').trim() || (i === 0 ? DEFAULT_CONCERT_ID : `concert-${i + 1}`);
+      if (seenConcertIds.has(cId)) {
+        cId = `${cId}-${i}`;
+      }
+      seenConcertIds.add(cId);
+
+      const sanitized = sanitizeSingleConcertData(cObj, fallbackCategories, cId);
+      const parsedDefaultPrice = parseTransferAmount(cObj.defaultPrice);
+
+      hydratedConcerts.push({
+        id: cId,
+        name: String(cObj.name ?? '').trim() || sanitized.spreadsheetTitle || `งานคอนเสิร์ต ${i + 1}`,
+        eventDate: String(cObj.eventDate ?? '').trim() || '',
+        notes: String(cObj.notes ?? '').trim(),
+        defaultPrice: parsedDefaultPrice > 0 ? parsedDefaultPrice : undefined,
+        categories: sanitized.categories,
+        categoryResults: sanitized.categoryResults,
+        expenses: sanitized.expenses,
+        spreadsheetId: String(cObj.spreadsheetId ?? '').trim() || 'template-import',
+        spreadsheetTitle: sanitized.spreadsheetTitle,
+        spreadsheetUrl:
+          typeof cObj.spreadsheetUrl === 'string' && cObj.spreadsheetUrl.trim()
+            ? cObj.spreadsheetUrl.trim()
+            : undefined,
+        availableSheets: sanitized.availableSheets,
+        lastSyncedAt:
+          typeof cObj.lastSyncedAt === 'string' && cObj.lastSyncedAt.trim()
+            ? cObj.lastSyncedAt
+            : updatedAt,
+        createdAt:
+          typeof cObj.createdAt === 'string' && cObj.createdAt.trim()
+            ? cObj.createdAt
+            : updatedAt,
+      });
+    }
+
+    if (hydratedConcerts.length > 0) {
+      const requestedActiveId = String(obj.activeConcertId ?? '').trim();
+      const activeConcert =
+        hydratedConcerts.find((c) => c.id === requestedActiveId) || hydratedConcerts[0];
+
+      return {
+        categories: activeConcert.categories,
+        categoryResults: activeConcert.categoryResults,
+        expenses: activeConcert.expenses,
+        spreadsheetTitle: activeConcert.spreadsheetTitle,
+        availableSheets: activeConcert.availableSheets,
+        updatedAt,
+        concerts: hydratedConcerts,
+        activeConcertId: activeConcert.id,
+      };
+    }
+  }
+
+  // Legacy single-event backup -> migrate smoothly into DEFAULT_CONCERT_ID
+  const single = sanitizeSingleConcertData(obj, fallbackCategories, DEFAULT_CONCERT_ID);
+  const legacyConcert: ConcertEvent = {
+    id: DEFAULT_CONCERT_ID,
+    name:
+      single.spreadsheetTitle && single.spreadsheetTitle !== 'ข้อมูลระบบจองโต๊ะ VIP & Standard'
+        ? single.spreadsheetTitle
+        : DEFAULT_CONCERT_NAME,
+    eventDate: '',
+    notes: '',
+    categories: single.categories,
+    categoryResults: single.categoryResults,
+    expenses: single.expenses,
+    spreadsheetId: 'template-import',
+    spreadsheetTitle: single.spreadsheetTitle,
+    availableSheets: single.availableSheets,
+    lastSyncedAt: updatedAt,
+    createdAt: updatedAt,
+  };
+
+  return {
+    categories: single.categories,
+    categoryResults: single.categoryResults,
+    expenses: single.expenses,
+    spreadsheetTitle: single.spreadsheetTitle,
+    availableSheets: single.availableSheets,
+    updatedAt,
+    concerts: [legacyConcert],
+    activeConcertId: legacyConcert.id,
   };
 }
 

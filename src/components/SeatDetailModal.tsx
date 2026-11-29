@@ -8,6 +8,7 @@ interface SeatDetailModalProps {
   records?: SeatRecord[];
   categoryColor?: string;
   categoryColorMap?: Record<string, string>;
+  concertDefaultPrice?: number;
   searchQuery?: string;
   showNotFound?: boolean;
   categoryNames?: string[];
@@ -24,6 +25,7 @@ export const SeatDetailModal: React.FC<SeatDetailModalProps> = ({
   records,
   categoryColor = '#2563EB',
   categoryColorMap = {},
+  concertDefaultPrice,
   searchQuery = '',
   showNotFound = false,
   categoryNames = [],
@@ -139,6 +141,7 @@ export const SeatDetailModal: React.FC<SeatDetailModalProps> = ({
                     <BookingCard
                       record={item}
                       categoryColor={itemColor}
+                      concertDefaultPrice={concertDefaultPrice}
                       onUpdateRecord={onUpdateRecord}
                       onDeleteRecord={
                         onDeleteRecord

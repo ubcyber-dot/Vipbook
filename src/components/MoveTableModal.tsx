@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   X,
   Search,
@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { CategoryConfig, SeatRecord } from '../types/booking';
 import { formatBaht } from './BookingCard';
+import { isActiveBookedSeat, matchesSeatSearchQuery } from '../utils/dateAndTable';
 
 interface MoveTableModalProps {
   isOpen: boolean;
@@ -51,10 +52,16 @@ export const MoveTableModal: React.FC<MoveTableModalProps> = ({
 
   // Transfer options
   const [appendTransferNote, setAppendTransferNote] = useState<boolean>(true);
+  const wasOpenRef = useRef<boolean>(false);
 
-  // Reset modal state whenever opened
+  // Reset modal state ONLY when transitioning closed -> open (never wipe selections on background records updates!)
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
 
     const initialSeat = initialSourceSeatId
       ? records.find((r) => r.id === initialSourceSeatId) || null
@@ -63,10 +70,10 @@ export const MoveTableModal: React.FC<MoveTableModalProps> = ({
     if (initialSeat) {
       setSourceId(initialSeat.id);
       setSourceCategoryFilter('all');
-      setSourceOnlyBooked(initialSeat.isBooked);
+      setSourceOnlyBooked(isActiveBookedSeat(initialSeat));
       setTargetCategoryFilter(initialSeat.categoryId);
     } else {
-      const firstBooked = records.find((r) => r.isBooked);
+      const firstBooked = records.find((r) => isActiveBookedSeat(r));
       setSourceId(firstBooked?.id || '');
       setSourceCategoryFilter('all');
       setSourceOnlyBooked(true);
@@ -79,6 +86,22 @@ export const MoveTableModal: React.FC<MoveTableModalProps> = ({
     setTargetOnlyEmpty(true);
     setAppendTransferNote(true);
   }, [isOpen, initialSourceSeatId, records]);
+
+  // Reset zone filters safely if categories change while open
+  useEffect(() => {
+    if (
+      sourceCategoryFilter !== 'all' &&
+      !categories.some((c) => c.id === sourceCategoryFilter)
+    ) {
+      setSourceCategoryFilter('all');
+    }
+    if (
+      targetCategoryFilter !== 'all' &&
+      !categories.some((c) => c.id === targetCategoryFilter)
+    ) {
+      setTargetCategoryFilter('all');
+    }
+  }, [categories, sourceCategoryFilter, targetCategoryFilter]);
 
   // Close on Escape
   useEffect(() => {
@@ -109,70 +132,57 @@ export const MoveTableModal: React.FC<MoveTableModalProps> = ({
   );
 
   const filteredSourceSeats = useMemo(() => {
-    const q = sourceSearch.trim().toLowerCase();
-    const qCompact = q.replace(/\s+/g, '');
+    const hasSearch = Boolean(sourceSearch.trim());
     return records.filter((r) => {
       if (sourceCategoryFilter !== 'all' && r.categoryId !== sourceCategoryFilter) {
         return false;
       }
-      if (sourceOnlyBooked && !r.isBooked && r.id !== sourceId) {
+      if (sourceOnlyBooked && !isActiveBookedSeat(r) && r.id !== sourceId) {
         return false;
       }
-      if (q) {
-        const matchTable =
-          r.tableNumber.toLowerCase().includes(q) ||
-          r.normalizedTableNumber.toLowerCase().includes(qCompact) ||
-          r.compactTableNumber.toLowerCase().includes(qCompact);
-        const matchName = r.fullName.toLowerCase().includes(q);
-        const matchPhone = r.phone.toLowerCase().includes(q);
-        const matchNote = (r.note || '').toLowerCase().includes(q);
-        if (!matchTable && !matchName && !matchPhone && !matchNote) return false;
+      if (hasSearch && !matchesSeatSearchQuery(r, sourceSearch)) {
+        return false;
       }
       return true;
     });
   }, [records, sourceCategoryFilter, sourceOnlyBooked, sourceSearch, sourceId]);
 
   const filteredTargetSeats = useMemo(() => {
-    const q = targetSearch.trim().toLowerCase();
-    const qCompact = q.replace(/\s+/g, '');
+    const hasSearch = Boolean(targetSearch.trim());
     return records.filter((r) => {
       if (r.id === sourceId) return false;
       if (targetCategoryFilter !== 'all' && r.categoryId !== targetCategoryFilter) {
         return false;
       }
-      if (targetOnlyEmpty && r.isBooked) {
+      if (targetOnlyEmpty && isActiveBookedSeat(r)) {
         return false;
       }
-      if (q) {
-        const matchTable =
-          r.tableNumber.toLowerCase().includes(q) ||
-          r.normalizedTableNumber.toLowerCase().includes(qCompact) ||
-          r.compactTableNumber.toLowerCase().includes(qCompact);
-        const matchName = r.fullName.toLowerCase().includes(q);
-        const matchPhone = r.phone.toLowerCase().includes(q);
-        if (!matchTable && !matchName && !matchPhone) return false;
+      if (hasSearch && !matchesSeatSearchQuery(r, targetSearch)) {
+        return false;
       }
       return true;
     });
   }, [records, sourceId, targetCategoryFilter, targetOnlyEmpty, targetSearch]);
 
   const totalBookedCount = useMemo(
-    () => records.filter((r) => r.isBooked).length,
+    () => records.filter((r) => isActiveBookedSeat(r)).length,
     [records]
   );
 
   const totalEmptyCount = useMemo(
-    () => records.filter((r) => !r.isBooked && r.id !== sourceId).length,
+    () => records.filter((r) => !isActiveBookedSeat(r) && r.id !== sourceId).length,
     [records, sourceId]
   );
 
   if (!isOpen) return null;
 
-  const isSwapMode = Boolean(sourceSeat?.isBooked && targetSeat?.isBooked);
+  const sourceBooked = Boolean(sourceSeat && isActiveBookedSeat(sourceSeat));
+  const targetBooked = Boolean(targetSeat && isActiveBookedSeat(targetSeat));
+  const isSwapMode = sourceBooked && targetBooked;
   const isCrossZone = Boolean(
     sourceSeat && targetSeat && sourceSeat.categoryId !== targetSeat.categoryId
   );
-  const hasAnyBooking = Boolean(sourceSeat?.isBooked || targetSeat?.isBooked);
+  const hasAnyBooking = sourceBooked || targetBooked;
   const canConfirm = Boolean(
     sourceSeat && targetSeat && sourceSeat.id !== targetSeat.id && hasAnyBooking
   );
