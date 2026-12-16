@@ -31,8 +31,19 @@ import { parsePaymentMethod } from '../utils/excelTemplate';
 import { formatBaht } from './BookingCard';
 import { AddTableModal } from './AddTableModal';
 import { DailyBookingStatusSection } from './DailyBookingStatusSection';
+import { DashboardChartsSection } from './DashboardChartsSection';
 import { SeatDetailModal } from './SeatDetailModal';
-import { isActiveBookedSeat } from '../utils/dateAndTable';
+import { isActiveBookedSeat, isCancelledStatusText } from '../utils/dateAndTable';
+
+function safeMoney(val: unknown): number {
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 0 ? n : 0;
+}
+
+function safeQty(val: unknown): number {
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0;
+}
 
 interface DashboardViewProps {
   records: SeatRecord[];
@@ -113,27 +124,33 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       const catRecords = records.filter((r) => r.categoryId === cat.id);
 
       const totalSeats = catRecords.length;
+      const nonCancelledRecords = catRecords.filter(
+        (r) => !isCancelledStatusText(r.rawPaidStatus)
+      );
       const bookedSeats = catRecords.filter((r) => isActiveBookedSeat(r)).length;
       const unbookedSeats = totalSeats - bookedSeats;
-      const paidSeats = catRecords.filter((r) => r.isPaid).length;
+      const paidSeats = nonCancelledRecords.filter((r) => r.isPaid).length;
       const unpaidSeats = totalSeats - paidSeats;
-      const checkedInSeats = catRecords.filter((r) => r.isCheckedIn).length;
+      const checkedInSeats = nonCancelledRecords.filter((r) => r.isCheckedIn).length;
       const uncheckedInSeats = totalSeats - checkedInSeats;
-      const ticketCollectedSeats = catRecords.filter((r) => r.isTicketCollected).length;
+      const ticketCollectedSeats = nonCancelledRecords.filter((r) => r.isTicketCollected).length;
       const unticketedSeats = totalSeats - ticketCollectedSeats;
-      const totalTransferAmount = catRecords.reduce((sum, r) => sum + (r.transferAmount || 0), 0);
-      const cashAmount = catRecords
+      const totalTransferAmount = nonCancelledRecords.reduce(
+        (sum, r) => sum + safeMoney(r.transferAmount),
+        0
+      );
+      const cashAmount = nonCancelledRecords
         .filter((r) => parsePaymentMethod(r.paymentMethod) === 'cash')
-        .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
-      const transferMethodAmount = catRecords
+        .reduce((sum, r) => sum + safeMoney(r.transferAmount), 0);
+      const transferMethodAmount = nonCancelledRecords
         .filter((r) => parsePaymentMethod(r.paymentMethod) === 'transfer')
-        .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
-      const paidCashAmount = catRecords
+        .reduce((sum, r) => sum + safeMoney(r.transferAmount), 0);
+      const paidCashAmount = nonCancelledRecords
         .filter((r) => r.isPaid && parsePaymentMethod(r.paymentMethod) === 'cash')
-        .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
-      const paidTransferAmount = catRecords
+        .reduce((sum, r) => sum + safeMoney(r.transferAmount), 0);
+      const paidTransferAmount = nonCancelledRecords
         .filter((r) => r.isPaid && parsePaymentMethod(r.paymentMethod) === 'transfer')
-        .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
+        .reduce((sum, r) => sum + safeMoney(r.transferAmount), 0);
       const cashSeats = catRecords.filter(
         (r) => isActiveBookedSeat(r) && parsePaymentMethod(r.paymentMethod) === 'cash'
       ).length;
@@ -219,34 +236,40 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   }, [records, categories, categoryResults]);
 
   const financialSummary = useMemo(() => {
-    const seatPaidRevenue = records
+    const activeCatIdSet = new Set(categories.map((c) => c.id));
+    const validRecords = records.filter(
+      (r) =>
+        (activeCatIdSet.size === 0 || activeCatIdSet.has(r.categoryId)) &&
+        !isCancelledStatusText(r.rawPaidStatus)
+    );
+    const seatPaidRevenue = validRecords
       .filter((r) => r.isPaid)
-      .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
-    const unpaidRevenue = records
+      .reduce((sum, r) => sum + safeMoney(r.transferAmount), 0);
+    const unpaidRevenue = validRecords
       .filter((r) => !r.isPaid)
-      .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
+      .reduce((sum, r) => sum + safeMoney(r.transferAmount), 0);
 
     const walkInCash = walkInSales
       .filter((w) => parsePaymentMethod(w.paymentMethod) === 'cash')
-      .reduce((sum, w) => sum + (w.totalAmount || 0), 0);
+      .reduce((sum, w) => sum + safeMoney(w.totalAmount), 0);
     const walkInTransfer = walkInSales
       .filter((w) => parsePaymentMethod(w.paymentMethod) === 'transfer')
-      .reduce((sum, w) => sum + (w.totalAmount || 0), 0);
+      .reduce((sum, w) => sum + safeMoney(w.totalAmount), 0);
     const walkInTotal = walkInCash + walkInTransfer;
-    const walkInTicketCount = walkInSales.reduce((sum, w) => sum + (w.quantity || 0), 0);
+    const walkInTicketCount = walkInSales.reduce((sum, w) => sum + safeQty(w.quantity), 0);
     const walkInCashTickets = walkInSales
       .filter((w) => parsePaymentMethod(w.paymentMethod) === 'cash')
-      .reduce((sum, w) => sum + (w.quantity || 0), 0);
+      .reduce((sum, w) => sum + safeQty(w.quantity), 0);
     const walkInTransferTickets = walkInSales
       .filter((w) => parsePaymentMethod(w.paymentMethod) === 'transfer')
-      .reduce((sum, w) => sum + (w.quantity || 0), 0);
+      .reduce((sum, w) => sum + safeQty(w.quantity), 0);
 
     const otherIncomeCash = incomes
       .filter((i) => parsePaymentMethod(i.paymentMethod) === 'cash')
-      .reduce((sum, i) => sum + (i.amount || 0), 0);
+      .reduce((sum, i) => sum + safeMoney(i.amount), 0);
     const otherIncomeTransfer = incomes
       .filter((i) => parsePaymentMethod(i.paymentMethod) === 'transfer')
-      .reduce((sum, i) => sum + (i.amount || 0), 0);
+      .reduce((sum, i) => sum + safeMoney(i.amount), 0);
     const otherIncomeTotal = otherIncomeCash + otherIncomeTransfer;
     const otherIncomeCashCount = incomes.filter(
       (i) => parsePaymentMethod(i.paymentMethod) === 'cash'
@@ -264,7 +287,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     const combinedCashAmount = stats.cashAmount + walkInCash + otherIncomeCash;
     const combinedPaidCashAmount = stats.paidCashAmount + walkInCash + otherIncomeCash;
 
-    const totalExpenses = expenses.reduce((sum, e) => sum + (e.amount || 0), 0);
+    const totalExpenses = expenses.reduce((sum, e) => sum + safeMoney(e.amount), 0);
     const netProfit = paidRevenue - totalExpenses;
     return {
       seatPaidRevenue,
@@ -291,6 +314,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     };
   }, [
     records,
+    categories,
     walkInSales,
     incomes,
     expenses,
@@ -894,6 +918,19 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
       </section>
 
+      {/* Interactive Charts & Analytics Section */}
+      <DashboardChartsSection
+        stats={stats}
+        financialSummary={financialSummary}
+        records={records}
+        categories={categories}
+        expenses={expenses}
+        incomes={incomes}
+        walkInSales={walkInSales}
+        onInspectCategoryInSeatMap={onInspectCategoryInSeatMap}
+        onOpenBackOffice={onOpenBackOffice}
+      />
+
       {/* Daily Ticket & Table Booking Status Breakdown */}
       <DailyBookingStatusSection
         records={records}
@@ -1116,6 +1153,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           activeSeat ? categoryColorMap[activeSeat.categoryId] || '#2563EB' : '#2563EB'
         }
         categoryColorMap={categoryColorMap}
+        concertName={concertName}
         concertDefaultPrice={concertDefaultPrice}
         onUpdateRecord={onUpdateRecord}
         onDeleteRecord={onDeleteRecord}
@@ -1132,6 +1170,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           categories={categories}
           existingRecords={records}
           initialTransferDate={addModalPrefillDate}
+          concertName={concertName}
           concertDefaultPrice={concertDefaultPrice}
           onAddRecord={onAddRecord}
           onAddMultipleRecords={onAddMultipleRecords}

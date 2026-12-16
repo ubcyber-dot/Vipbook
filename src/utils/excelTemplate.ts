@@ -25,6 +25,10 @@ import {
   stripTablePrefix,
   toArabicDigits,
 } from './dateAndTable';
+import {
+  generate16DigitTicketCode,
+  normalize16DigitCodeInput,
+} from './ticketCode';
 
 export const DEFAULT_CONCERT_ID = 'concert-default';
 export const DEFAULT_CONCERT_NAME = 'งานคอนเสิร์ตหลัก (เริ่มต้น)';
@@ -129,6 +133,7 @@ export const WALKIN_TEMPLATE_HEADERS = [
   'วิธีชำระเงิน',
   'หมายเหตุ / ลูกค้า',
   'ลิงก์สลิป',
+  'รหัส 16 หลัก (Barcode/QR)',
 ];
 
 export const INCOME_CATEGORY_OPTIONS: Array<{
@@ -504,6 +509,19 @@ export function resolveColumnMapFromRow(headerRow: string[]): {
     ],
     13
   );
+  const colO = findIndexByAliases(
+    [
+      'รหัส16หลัก',
+      'รหัสบาร์โค้ด',
+      'รหัสqr',
+      'บาร์โค้ด',
+      'barcode',
+      'barcodecode',
+      'qrcode',
+      'ticketcode',
+    ],
+    14
+  );
 
   const matches = [colA, colB, colC, colD, colE, colF, colG].filter((c) => c.matched).length;
 
@@ -523,6 +541,7 @@ export function resolveColumnMapFromRow(headerRow: string[]): {
       noteIdx: colL.matched ? colL.idx : 11,
       slipUrl2Idx: colM.matched ? colM.idx : 12,
       paymentMethodIdx: colN.matched ? colN.idx : 13,
+      barcodeCodeIdx: colO.matched ? colO.idx : 14,
       headers: headerRow.map((h) => String(h ?? '').replace(/^\uFEFF/, '').trim()),
       matchedByHeader: matches > 0,
     },
@@ -657,6 +676,10 @@ export function parseSheetRowsToCategoryResult(
       columnMap.paymentMethodIdx !== undefined ? row[columnMap.paymentMethodIdx] : '';
     const paymentMethod = parsePaymentMethod(rawPaymentMethod);
 
+    const rawBarcodeCell =
+      columnMap.barcodeCodeIdx !== undefined ? row[columnMap.barcodeCodeIdx] : '';
+    const existingBarcode = normalize16DigitCodeInput(String(rawBarcodeCell ?? ''));
+
     // Skip completely blank rows
     if (
       !rawTableNo &&
@@ -705,6 +728,16 @@ export function parseSheetRowsToCategoryResult(
         isTicketCollected ||
         isExplicitActiveBookingStatusText(rawPaidStatus));
 
+    const barcodeCode =
+      existingBarcode ||
+      generate16DigitTicketCode({
+        dateStr: cleanTransferDate || undefined,
+        categoryId: cat.id,
+        categoryName: cat.name,
+        tableNumber,
+        sequenceNumber: r + 1,
+      });
+
     records.push({
       id: `${cat.id}-row-${r + 1}-${normalizedTableNumber}`,
       rowNumber: r + 1,
@@ -730,6 +763,7 @@ export function parseSheetRowsToCategoryResult(
       isTicketCollected,
       ticketCollectedAt: ticketCollectedAt === '-' ? '' : ticketCollectedAt,
       note,
+      barcodeCode,
     });
   }
 
@@ -919,6 +953,19 @@ export function buildUpdatedSeatRecord(
 
   const paymentMethod: PaymentMethod = parsePaymentMethod(merged.paymentMethod);
 
+  const explicitBarcode = normalize16DigitCodeInput(
+    patch.barcodeCode !== undefined ? patch.barcodeCode : merged.barcodeCode
+  );
+  const barcodeCode =
+    explicitBarcode ||
+    generate16DigitTicketCode({
+      dateStr: transferDate || undefined,
+      categoryId: merged.categoryId,
+      categoryName: merged.categoryName,
+      tableNumber,
+      sequenceNumber: merged.rowNumber,
+    });
+
   return {
     ...merged,
     tableNumber,
@@ -940,6 +987,7 @@ export function buildUpdatedSeatRecord(
     isTicketCollected,
     ticketCollectedAt,
     note,
+    barcodeCode,
   };
 }
 
@@ -1050,9 +1098,20 @@ export function buildCurrentDataWorkbook(
         'หมายเหตุ',
         'ลิ้งค์สลีป 2',
         'วิธีชำระเงิน',
+        'รหัส 16 หลัก (Barcode/QR)',
       ],
     ];
     for (const r of records) {
+      const code16 =
+        normalize16DigitCodeInput(r.barcodeCode) ||
+        generate16DigitTicketCode({
+          dateStr: r.transferDate || undefined,
+          categoryId: r.categoryId,
+          categoryName: r.categoryName,
+          tableNumber: r.tableNumber,
+          sequenceNumber: r.rowNumber,
+          categories,
+        });
       rows.push([
         r.tableNumber,
         r.fullName || '',
@@ -1069,6 +1128,7 @@ export function buildCurrentDataWorkbook(
         r.note || '',
         r.slipUrl2 && !r.slipUrl2.startsWith('data:') ? r.slipUrl2 : r.slipUrl2 ? '[แนบรูปสลิป 2 ในระบบ]' : '',
         getPaymentMethodLabel(r.paymentMethod),
+        code16,
       ]);
     }
 
@@ -1088,6 +1148,7 @@ export function buildCurrentDataWorkbook(
       { wch: 32 },
       { wch: 36 },
       { wch: 16 },
+      { wch: 22 },
     ];
     XLSX.utils.book_append_sheet(wb, ws, finalName);
   }
@@ -1150,7 +1211,14 @@ export function buildCurrentDataWorkbook(
 
   // Sheet: ขายบัตร Walk-in (Standalone Walk-in Ticket Sales)
   const walkInRows: (string | number)[][] = [WALKIN_TEMPLATE_HEADERS];
-  for (const w of walkInSales) {
+  walkInSales.forEach((w, idx) => {
+    const code16 =
+      normalize16DigitCodeInput(w.barcodeCode) ||
+      generate16DigitTicketCode({
+        dateStr: w.saleDate || w.createdAt,
+        isWalkIn: true,
+        sequenceNumber: idx + 1,
+      });
     walkInRows.push([
       w.saleDate || '',
       w.saleTime || '',
@@ -1164,8 +1232,9 @@ export function buildCurrentDataWorkbook(
         : w.slipUrl
         ? '[แนบรูปสลิปในระบบ]'
         : '',
+      code16,
     ]);
-  }
+  });
   const walkInWs = XLSX.utils.aoa_to_sheet(walkInRows);
   walkInWs['!cols'] = [
     { wch: 16 },
@@ -1176,39 +1245,48 @@ export function buildCurrentDataWorkbook(
     { wch: 16 },
     { wch: 30 },
     { wch: 36 },
+    { wch: 22 },
   ];
   XLSX.utils.book_append_sheet(wb, walkInWs, 'ขายบัตร Walk-in');
 
   // Sheet: สรุปงบการเงิน (Financial Summary)
-  const allRecords = categoryResults.flatMap((r) => r.records || []);
+  const safeNum = (value: unknown): number => {
+    const n = Number(value);
+    return Number.isFinite(n) && n >= 0 ? n : 0;
+  };
+  const activeCatIds = new Set(categories.map((c) => c.id));
+  const allRecords = categoryResults
+    .filter((r) => activeCatIds.has(r.categoryId))
+    .flatMap((r) => r.records || [])
+    .filter((r) => !isCancelledStatusText(r.rawPaidStatus));
   const seatCashTotal = allRecords
-    .filter((r) => r.paymentMethod === 'cash')
-    .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
+    .filter((r) => parsePaymentMethod(r.paymentMethod) === 'cash')
+    .reduce((sum, r) => sum + safeNum(r.transferAmount), 0);
   const seatCashPaid = allRecords
-    .filter((r) => r.paymentMethod === 'cash' && r.isPaid)
-    .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
+    .filter((r) => r.isPaid && parsePaymentMethod(r.paymentMethod) === 'cash')
+    .reduce((sum, r) => sum + safeNum(r.transferAmount), 0);
   const seatTransferTotal = allRecords
-    .filter((r) => r.paymentMethod !== 'cash')
-    .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
+    .filter((r) => parsePaymentMethod(r.paymentMethod) !== 'cash')
+    .reduce((sum, r) => sum + safeNum(r.transferAmount), 0);
   const seatTransferPaid = allRecords
-    .filter((r) => r.paymentMethod !== 'cash' && r.isPaid)
-    .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
+    .filter((r) => r.isPaid && parsePaymentMethod(r.paymentMethod) !== 'cash')
+    .reduce((sum, r) => sum + safeNum(r.transferAmount), 0);
 
   const walkInCash = walkInSales
     .filter((w) => parsePaymentMethod(w.paymentMethod) === 'cash')
-    .reduce((sum, w) => sum + (w.totalAmount || 0), 0);
+    .reduce((sum, w) => sum + safeNum(w.totalAmount), 0);
   const walkInTransfer = walkInSales
     .filter((w) => parsePaymentMethod(w.paymentMethod) !== 'cash')
-    .reduce((sum, w) => sum + (w.totalAmount || 0), 0);
+    .reduce((sum, w) => sum + safeNum(w.totalAmount), 0);
   const walkInTotal = walkInCash + walkInTransfer;
-  const walkInTicketCount = walkInSales.reduce((sum, w) => sum + (w.quantity || 0), 0);
+  const walkInTicketCount = walkInSales.reduce((sum, w) => sum + safeNum(w.quantity), 0);
 
   const extraIncomeCash = incomes
-    .filter((i) => i.paymentMethod === 'cash')
-    .reduce((sum, i) => sum + (i.amount || 0), 0);
+    .filter((i) => parsePaymentMethod(i.paymentMethod) === 'cash')
+    .reduce((sum, i) => sum + safeNum(i.amount), 0);
   const extraIncomeTransfer = incomes
-    .filter((i) => i.paymentMethod !== 'cash')
-    .reduce((sum, i) => sum + (i.amount || 0), 0);
+    .filter((i) => parsePaymentMethod(i.paymentMethod) !== 'cash')
+    .reduce((sum, i) => sum + safeNum(i.amount), 0);
   const extraIncomeTotal = extraIncomeCash + extraIncomeTransfer;
 
   const cashTotalRevenue = seatCashTotal + walkInCash + extraIncomeCash;
@@ -1221,7 +1299,7 @@ export function buildCurrentDataWorkbook(
   const unpaidRevenue = Math.max(0, seatTotalRevenue - seatPaidRevenue);
   const paidRevenue = seatPaidRevenue + walkInTotal + extraIncomeTotal;
   const totalRevenue = seatTotalRevenue + walkInTotal + extraIncomeTotal;
-  const totalExpenses = expenses.reduce((sum, e) => sum + (e.amount || 0), 0);
+  const totalExpenses = expenses.reduce((sum, e) => sum + safeNum(e.amount), 0);
   const netProfitPaid = paidRevenue - totalExpenses;
 
   const summaryRows: (string | number)[][] = [
@@ -1322,6 +1400,7 @@ export function parseWalkInSalesFromWorkbook(workbook: ParsedExcelWorkbook): Wal
     const methodVal = parsePaymentMethod(row[5]);
     const noteVal = String(row[6] ?? '').trim();
     const slipVal = extractSlipUrl(row[7], sheet.formulaRows?.[r]?.[7]);
+    const rawBarcodeVal = normalize16DigitCodeInput(String(row[8] ?? ''));
 
     if (totalAmountVal <= 0 && unitPriceVal <= 0 && !noteVal) continue;
     if (normalizeHeader(dateVal).includes('วันที่ขาย')) continue;
@@ -1334,6 +1413,7 @@ export function parseWalkInSalesFromWorkbook(workbook: ParsedExcelWorkbook): Wal
         : qtyVal > 0
         ? Math.round((finalTotal / qtyVal) * 100) / 100
         : 0;
+    const saleDateClean = dateVal || getTodayThaiDateString();
 
     result.push({
       id: `walkin-import-${Date.now()}-${r}`,
@@ -1342,10 +1422,17 @@ export function parseWalkInSalesFromWorkbook(workbook: ParsedExcelWorkbook): Wal
       totalAmount: finalTotal,
       pricingMode: 'unit',
       paymentMethod: methodVal,
-      saleDate: dateVal || getTodayThaiDateString(),
+      saleDate: saleDateClean,
       saleTime: timeVal,
       slipUrl: slipVal,
       customerNote: noteVal,
+      barcodeCode:
+        rawBarcodeVal ||
+        generate16DigitTicketCode({
+          dateStr: saleDateClean,
+          isWalkIn: true,
+          sequenceNumber: r,
+        }),
       createdAt: new Date().toISOString(),
     });
   }
@@ -1814,6 +1901,7 @@ function sanitizeSingleConcertData(
         isTicketCollected,
         ticketCollectedAt: String(r.ticketCollectedAt ?? '').trim(),
         note: String(r.note ?? '').trim(),
+        barcodeCode: normalize16DigitCodeInput(String(r.barcodeCode ?? '')) || undefined,
       };
 
       cleanRecords.push(buildUpdatedSeatRecord(baseRecord, { concertId, paymentMethod }));
@@ -1950,6 +2038,13 @@ function sanitizeSingleConcertData(
     const finalUnit =
       unitPrice > 0 ? unitPrice : qty > 0 ? Math.round((finalTotal / qty) * 100) / 100 : 0;
 
+    const saleDateClean = String(w.saleDate ?? '').trim() || getTodayThaiDateString();
+    const createdAtClean =
+      typeof w.createdAt === 'string' && w.createdAt.trim()
+        ? w.createdAt
+        : new Date().toISOString();
+    const existingWalkInBarcode = normalize16DigitCodeInput(String(w.barcodeCode ?? ''));
+
     sanitizedWalkInSales.push({
       id: wId,
       concertId,
@@ -1958,7 +2053,7 @@ function sanitizeSingleConcertData(
       totalAmount: finalTotal,
       pricingMode: w.pricingMode === 'total' ? 'total' : 'unit',
       paymentMethod: parsePaymentMethod(w.paymentMethod),
-      saleDate: String(w.saleDate ?? '').trim() || getTodayThaiDateString(),
+      saleDate: saleDateClean,
       saleTime: String(w.saleTime ?? '').trim(),
       slipUrl: sanitizeSafeUrl(String(w.slipUrl ?? '')),
       slipFileId:
@@ -1966,10 +2061,16 @@ function sanitizeSingleConcertData(
           ? w.slipFileId.trim()
           : undefined,
       customerNote: note,
-      createdAt:
-        typeof w.createdAt === 'string' && w.createdAt.trim()
-          ? w.createdAt
-          : new Date().toISOString(),
+      barcodeCode:
+        existingWalkInBarcode ||
+        generate16DigitTicketCode({
+          dateStr: saleDateClean || createdAtClean,
+          isWalkIn: true,
+          sequenceNumber: idx + 1,
+        }),
+      isCheckedIn: Boolean(w.isCheckedIn),
+      checkedInAt: String(w.checkedInAt ?? '').trim(),
+      createdAt: createdAtClean,
     });
   }
 

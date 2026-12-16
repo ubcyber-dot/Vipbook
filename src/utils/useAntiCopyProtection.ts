@@ -2,18 +2,14 @@ import { useEffect } from 'react';
 
 /**
  * Global anti-copy & inspect deterrence hook:
- * - Disables right-click context menu across the app
+ * - Preserves normal right-click context menu across the entire app
  * - Blocks common DevTools & view-source keyboard shortcuts
  *   (F12, Ctrl+Shift+I/J/C, Ctrl+U, Cmd+Option+I/J/C/U)
  * - Prevents image dragging (dragstart on <img>)
- * Keeps normal typing, editing, and form interaction inside inputs/textareas working smoothly.
+ * Keeps normal typing, editing, right-click, and form interaction working smoothly.
  */
 export function useAntiCopyProtection(): void {
   useEffect(() => {
-    const handleContextMenu = (e: MouseEvent) => {
-      e.preventDefault();
-    };
-
     const handleKeyDown = (e: KeyboardEvent) => {
       const key = (e.key || '').toLowerCase();
       const isCtrlOrMeta = e.ctrlKey || e.metaKey;
@@ -59,12 +55,10 @@ export function useAntiCopyProtection(): void {
       }
     };
 
-    document.addEventListener('contextmenu', handleContextMenu);
     window.addEventListener('keydown', handleKeyDown, true);
     document.addEventListener('dragstart', handleDragStart, true);
 
     return () => {
-      document.removeEventListener('contextmenu', handleContextMenu);
       window.removeEventListener('keydown', handleKeyDown, true);
       document.removeEventListener('dragstart', handleDragStart, true);
     };

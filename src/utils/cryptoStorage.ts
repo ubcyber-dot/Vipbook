@@ -142,19 +142,27 @@ export function getEncryptedStorageItem<T = unknown>(key: string): T | null {
     const raw = localStorage.getItem(key);
     if (raw === null || raw === '') return null;
 
-    // Fast path for plain non-JSON strings (e.g., legacy activeConcertId saved as raw string)
     const trimmed = raw.trim();
+    if (!trimmed || trimmed === 'null' || trimmed === 'undefined' || trimmed === 'NaN') {
+      return null;
+    }
+
+    // Fast path for legacy plain-string identifiers (e.g., activeConcertId saved before encryption)
     if (
       !trimmed.startsWith('{') &&
       !trimmed.startsWith('[') &&
       !trimmed.startsWith('"') &&
       !trimmed.startsWith('U2FsdGVkX1')
     ) {
-      return raw as unknown as T;
+      // Reject boolean/numeric/corrupted-delimiter primitives that cannot be legacy IDs
+      if (trimmed === 'true' || trimmed === 'false' || /[\r\n]/.test(trimmed)) {
+        return null;
+      }
+      return trimmed as unknown as T;
     }
 
-    const { data } = decryptJsonPayload<T>(raw);
-    return data;
+    const { data } = decryptJsonPayload<T>(trimmed);
+    return data ?? null;
   } catch (err) {
     console.error(`Failed to read/decrypt localStorage key "${key}":`, err);
     return null;

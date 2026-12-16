@@ -205,28 +205,53 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({
       const { folder, images } = await listDriveFolderImages(activeConcertName);
       setDriveImageFolder(folder);
       setDriveImageCount(images.length);
-    } catch {
+    } catch (listErr) {
+      console.error('[GoogleDriveModal] listDriveFolderImages failed, retrying ensureDriveImageFolder:', listErr);
       try {
         const folder = await ensureDriveImageFolder(activeConcertName);
         setDriveImageFolder(folder);
         setDriveImageCount(0);
-      } catch {
-        // ignore passive folder check failure
+      } catch (ensureErr) {
+        console.error('[GoogleDriveModal] ensureDriveImageFolder failed:', ensureErr);
       }
     } finally {
       setIsCheckingImageFolder(false);
     }
   }, [activeConcertName]);
 
+  const wasModalOpenRef = React.useRef(false);
+  const clientIdNoticeTimerRef = React.useRef<number | null>(null);
+  const copiedOriginTimerRef = React.useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (clientIdNoticeTimerRef.current !== null) {
+        window.clearTimeout(clientIdNoticeTimerRef.current);
+      }
+      if (copiedOriginTimerRef.current !== null) {
+        window.clearTimeout(copiedOriginTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isOpen) {
+      wasModalOpenRef.current = false;
+      return;
+    }
+    if (!wasModalOpenRef.current) {
+      wasModalOpenRef.current = true;
+      setClientIdInput(getStoredDriveClientId());
+      setFilename(getCanonicalFilename(uploadFormat));
+      setErrorMessage(null);
+      setStatusNotice(null);
+      setPendingOverwrite(null);
+      setPendingRestoreFile(null);
+    }
+  }, [isOpen, uploadFormat]);
+
   useEffect(() => {
     if (!isOpen) return;
-    setClientIdInput(getStoredDriveClientId());
-    setFilename(getCanonicalFilename(uploadFormat));
-    setErrorMessage(null);
-    setStatusNotice(null);
-    setPendingOverwrite(null);
-    setPendingRestoreFile(null);
-
     if (connectionState.connected && !connectionState.needsReauth) {
       refreshDriveFiles();
       handleCheckImageFolder();
@@ -291,14 +316,26 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({
     setClientIdInput(cleaned);
     setClientIdSavedNotice(true);
     setErrorMessage(null);
-    window.setTimeout(() => setClientIdSavedNotice(false), 2500);
+    if (clientIdNoticeTimerRef.current !== null) {
+      window.clearTimeout(clientIdNoticeTimerRef.current);
+    }
+    clientIdNoticeTimerRef.current = window.setTimeout(() => {
+      setClientIdSavedNotice(false);
+      clientIdNoticeTimerRef.current = null;
+    }, 2500);
   };
 
   const handleCopyOrigin = async () => {
     try {
       await navigator.clipboard.writeText(currentOrigin);
       setCopiedOrigin(true);
-      window.setTimeout(() => setCopiedOrigin(false), 2000);
+      if (copiedOriginTimerRef.current !== null) {
+        window.clearTimeout(copiedOriginTimerRef.current);
+      }
+      copiedOriginTimerRef.current = window.setTimeout(() => {
+        setCopiedOrigin(false);
+        copiedOriginTimerRef.current = null;
+      }, 2000);
     } catch {
       // ignore clipboard errors
     }

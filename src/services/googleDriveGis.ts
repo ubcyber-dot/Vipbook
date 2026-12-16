@@ -201,7 +201,13 @@ export function hydrateSessionFromStorage(): DriveConnectionState {
     const parsed = getEncryptedStorageItem<Partial<PersistedDriveSession>>(
       STORAGE_KEY_GDRIVE_SESSION
     );
-    if (parsed && typeof parsed.access_token === 'string' && parsed.access_token.trim()) {
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed) &&
+      typeof parsed.access_token === 'string' &&
+      parsed.access_token.trim()
+    ) {
       currentToken = parsed.access_token;
       currentExpiresAt =
         typeof parsed.expires_at === 'number' && Number.isFinite(parsed.expires_at)
@@ -215,8 +221,8 @@ export function hydrateSessionFromStorage(): DriveConnectionState {
         parsed.user && typeof parsed.user === 'object' ? parsed.user : null;
       sessionNeedsReauth = false;
     }
-  } catch {
-    // ignore malformed storage entry
+  } catch (err) {
+    console.error('[Google Drive] Failed to hydrate stored session:', err);
   }
   return getDriveConnectionState();
 }
@@ -284,6 +290,7 @@ export function saveDriveClientId(clientId: string): string {
     sessionNeedsReauth = false;
     clearPersistedSessionStorage();
     clearActiveDriveFiles();
+    clearAllFolderCaches();
     emitConnectionChange();
   }
 
@@ -296,7 +303,7 @@ function isTokenCurrentlyValid(bufferMs = 60_000): boolean {
 }
 
 export function getDriveConnectionState(): DriveConnectionState {
-  const hasSession = Boolean(currentToken || currentDriveUser);
+  const hasSession = Boolean(currentToken || currentDriveUser || sessionNeedsReauth);
   const tokenValid = isTokenCurrentlyValid(30_000);
   return {
     connected: hasSession,
@@ -330,12 +337,26 @@ export function ensureGisLoaded(timeoutMs = 10_000): Promise<void> {
       `script[src^="${GIS_SCRIPT_URL}"]`
     );
 
+    const startedAt = Date.now();
+    let settled = false;
+    let intervalId: number | null = null;
+
+    const cleanup = () => {
+      if (intervalId !== null) {
+        window.clearInterval(intervalId);
+        intervalId = null;
+      }
+    };
+
     if (!existingScript) {
       const script = document.createElement('script');
       script.src = GIS_SCRIPT_URL;
       script.async = true;
       script.defer = true;
       script.onerror = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
         reject(
           new Error(
             'ไม่สามารถโหลด Google Identity Services (accounts.google.com/gsi/client) ได้ กรุณาตรวจสอบอินเทอร์เน็ตหรือตัวบล็อกโฆษณา'
@@ -345,15 +366,18 @@ export function ensureGisLoaded(timeoutMs = 10_000): Promise<void> {
       document.head.appendChild(script);
     }
 
-    const startedAt = Date.now();
-    const interval = window.setInterval(() => {
+    intervalId = window.setInterval(() => {
       if (window.google?.accounts?.oauth2?.initTokenClient) {
-        window.clearInterval(interval);
+        if (settled) return;
+        settled = true;
+        cleanup();
         resolve();
         return;
       }
       if (Date.now() - startedAt >= timeoutMs) {
-        window.clearInterval(interval);
+        if (settled) return;
+        settled = true;
+        cleanup();
         reject(
           new Error(
             'หมดเวลารอโหลด Google Identity Services (GIS) กรุณารีเฟรชหน้าเว็บหรือตรวจสอบว่า accounts.google.com ไม่ได้ถูกบล็อก'
@@ -365,16 +389,24 @@ export function ensureGisLoaded(timeoutMs = 10_000): Promise<void> {
 }
 
 async function fetchDriveAboutUser(token: string): Promise<DriveConnectedUser | null> {
+  const url =
+    'https://www.googleapis.com/drive/v3/about?fields=user(displayName,emailAddress,photoLink)';
   try {
-    const res = await fetch(
-      'https://www.googleapis.com/drive/v3/about?fields=user(displayName,emailAddress,photoLink)',
-      {
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
-      }
-    );
-    if (!res.ok) return null;
+    const res = await fetch(url, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    });
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => '');
+      console.error('[Google Drive API Error] fetchDriveAboutUser failed:', {
+        status: res.status,
+        statusText: res.statusText,
+        url,
+        payload: errBody,
+      });
+      return null;
+    }
     const data = await res.json();
     if (data?.user) {
       return {
@@ -383,8 +415,8 @@ async function fetchDriveAboutUser(token: string): Promise<DriveConnectedUser | 
         photoLink: data.user.photoLink,
       };
     }
-  } catch {
-    // Non-fatal: drive.file token still works even if about endpoint fails
+  } catch (err) {
+    console.error('[Google Drive API Error] fetchDriveAboutUser network error:', err);
   }
   return null;
 }
@@ -624,6 +656,7 @@ export function disconnectGoogleDrive(): Promise<void> {
 
   clearPersistedSessionStorage();
   clearActiveDriveFiles();
+  clearAllFolderCaches();
   emitConnectionChange();
 
   return new Promise((resolve) => {
@@ -641,17 +674,63 @@ export function disconnectGoogleDrive(): Promise<void> {
 
 async function parseGoogleApiError(res: Response): Promise<string> {
   const rawText = await res.text().catch(() => '');
+  let parsed: any = null;
   try {
-    const parsed = JSON.parse(rawText);
-    const apiErr = parsed?.error;
-    if (apiErr) {
-      const code = apiErr.code || res.status;
-      const reason = apiErr.errors?.[0]?.reason ? ` [${apiErr.errors[0].reason}]` : '';
-      const message = apiErr.message || res.statusText || 'Unknown Google Drive API error';
-      return `Google Drive API Error ${code}${reason}: ${message}`;
-    }
+    parsed = rawText ? JSON.parse(rawText) : null;
   } catch {
     // not JSON
+  }
+
+  console.error('[Google Drive API Error]', {
+    status: res.status,
+    statusText: res.statusText,
+    url: res.url,
+    payload: parsed ?? rawText,
+  });
+
+  const apiErr = parsed?.error;
+  if (apiErr) {
+    const code = apiErr.code || res.status;
+    const reasonCode = String(apiErr.errors?.[0]?.reason || '');
+    const reason = reasonCode ? ` [${reasonCode}]` : '';
+    const message = apiErr.message || res.statusText || 'Unknown Google Drive API error';
+
+    if (code === 401 || reasonCode === 'authError') {
+      sessionNeedsReauth = true;
+      currentToken = null;
+      currentExpiresAt = 0;
+      emitConnectionChange();
+      return 'สิทธิ์การเชื่อมต่อ Google Drive หมดอายุ (401) กรุณากด "Reconnect Google Drive" เพื่อยืนยันสิทธิ์อีกครั้ง';
+    }
+    if (code === 403) {
+      if (reasonCode === 'insufficientPermissions' || reasonCode === 'insufficientFilePermissions') {
+        sessionNeedsReauth = true;
+        emitConnectionChange();
+        return 'บัญชี Google ไม่มีสิทธิ์เข้าถึงไฟล์หรือโฟลเดอร์นี้ (403) กรุณากด "Reconnect Google Drive" และอนุญาตสิทธิ์ drive.file';
+      }
+      if (reasonCode === 'accessNotConfigured') {
+        return 'ยังไม่ได้เปิดใช้งาน Google Drive API ใน Google Cloud Project นี้ (403 accessNotConfigured)';
+      }
+      if (reasonCode === 'storageQuotaExceeded') {
+        return 'พื้นที่จัดเก็บ Google Drive เต็มแล้ว (403 storageQuotaExceeded) กรุณาเพิ่มพื้นที่ว่างก่อนอัปโหลด';
+      }
+      if (reasonCode === 'rateLimitExceeded' || reasonCode === 'userRateLimitExceeded') {
+        return 'ส่งคำขอไปยัง Google Drive ถี่เกินไป (403 Rate Limit) กรุณารอสักครู่แล้วลองใหม่อีกครั้ง';
+      }
+    }
+
+    return `Google Drive API Error ${code}${reason}: ${message}`;
+  }
+
+  if (res.status === 401) {
+    sessionNeedsReauth = true;
+    currentToken = null;
+    currentExpiresAt = 0;
+    emitConnectionChange();
+    return 'สิทธิ์การเชื่อมต่อ Google Drive หมดอายุ (HTTP 401) กรุณากด Reconnect ใหม่อีกครั้ง';
+  }
+  if (res.status === 403) {
+    return 'ถูกปฏิเสธสิทธิ์จาก Google Drive (HTTP 403) กรุณาตรวจสอบสิทธิ์การเข้าถึงหรือเชื่อมต่อบัญชีใหม่อีกครั้ง';
   }
   return `Google Drive API Error (HTTP ${res.status}): ${rawText || res.statusText || 'Request failed'}`;
 }
@@ -667,7 +746,7 @@ async function ensureValidAccessToken(): Promise<string> {
     );
   }
 
-  if (!currentToken && !currentDriveUser) {
+  if (!currentToken && !currentDriveUser && !sessionNeedsReauth) {
     throw new Error(
       'ยังไม่ได้เชื่อมต่อ Google Drive กรุณากดปุ่ม "Connect Google Drive" ก่อนใช้งาน'
     );
@@ -701,6 +780,7 @@ async function driveAuthorizedFetch(
         headers,
       });
     } catch (err: any) {
+      console.error('[Google Drive API Network Error]', { url, error: err });
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
         throw new Error(
           'ขาดการเชื่อมต่ออินเทอร์เน็ต (Offline) กรุณาตรวจสอบเครือข่ายแล้วลองใหม่อีกครั้ง'
@@ -715,9 +795,28 @@ async function driveAuthorizedFetch(
   let res = await execute(token);
 
   if (res.status === 401) {
+    const first401Body = await res.clone().text().catch(() => '');
+    console.warn('[Google Drive API 401] Attempting silent token refresh & retry:', {
+      url,
+      payload: first401Body,
+    });
     // Seamlessly attempt silent token refresh and retry the request once
-    token = await refreshAccessTokenSilently();
+    try {
+      token = await refreshAccessTokenSilently();
+    } catch (refreshErr) {
+      currentToken = null;
+      currentExpiresAt = 0;
+      sessionNeedsReauth = true;
+      emitConnectionChange();
+      throw refreshErr;
+    }
     res = await execute(token);
+    if (res.status === 401) {
+      currentToken = null;
+      currentExpiresAt = 0;
+      sessionNeedsReauth = true;
+      emitConnectionChange();
+    }
   }
 
   return res;
@@ -730,6 +829,8 @@ export interface UploadToDriveParams {
   description?: string;
   /** Optional existing file ID to update in-place via PATCH */
   existingFileId?: string;
+  /** When false (e.g. saving a timestamped copy), preserve the existing tracked canonical file */
+  trackAsActive?: boolean;
 }
 
 /**
@@ -833,11 +934,13 @@ export async function uploadFileToGoogleDrive(
     size: data.size,
   };
 
-  // Track this file as the active canonical file for its format so future saves update it cleanly
-  const isJson =
-    uploaded.mimeType === 'application/json' ||
-    uploaded.name.toLowerCase().endsWith('.json');
-  saveActiveDriveFile(isJson ? 'json' : 'xlsx', uploaded);
+  // Track this file as the active canonical file unless explicitly saving a separate copy
+  if (params.trackAsActive !== false) {
+    const isJson =
+      uploaded.mimeType === 'application/json' ||
+      uploaded.name.toLowerCase().endsWith('.json');
+    saveActiveDriveFile(isJson ? 'json' : 'xlsx', uploaded);
+  }
 
   return uploaded;
 }
@@ -1007,12 +1110,10 @@ function savePersistedFolderCache(key: string, info: DriveImageFolderInfo) {
   }
 }
 
-function clearPersistedFolderCacheEntry(key: string) {
-  folderCache.delete(key);
+function clearAllFolderCaches() {
+  folderCache.clear();
   try {
-    const existing = loadPersistedFolderCache();
-    delete existing[key];
-    localStorage.setItem(STORAGE_KEY_GDRIVE_IMAGE_FOLDERS, JSON.stringify(existing));
+    localStorage.removeItem(STORAGE_KEY_GDRIVE_IMAGE_FOLDERS);
   } catch {
     // ignore
   }
@@ -1206,9 +1307,29 @@ export async function uploadImageToDriveFolder(params: {
   let targetFolder = await ensureDriveImageFolder(params.concertName, false);
   let res = await uploadIntoFolder(targetFolder);
 
-  // If cached folder was deleted in Drive (404), recreate folder & retry upload once
-  if (res.status === 404) {
-    clearPersistedFolderCacheEntry(`root::${DEFAULT_DRIVE_IMAGES_FOLDER_NAME}`);
+  // If cached folder was deleted (404) or folder permissions changed (403 non-quota/non-rateLimit), recreate folder & retry once
+  let shouldRetryFolder = res.status === 404;
+  if (res.status === 403) {
+    try {
+      const cloned = await res.clone().json();
+      const reason = String(cloned?.error?.errors?.[0]?.reason || '');
+      if (
+        !reason ||
+        reason === 'notFound' ||
+        reason === 'insufficientFilePermissions' ||
+        reason === 'cannotAddParent'
+      ) {
+        shouldRetryFolder = true;
+      }
+    } catch {
+      shouldRetryFolder = false;
+    }
+  }
+  if (shouldRetryFolder) {
+    console.warn(
+      `[Google Drive] Target image folder returned HTTP ${res.status}; clearing folder cache and retrying once.`
+    );
+    clearAllFolderCaches();
     targetFolder = await ensureDriveImageFolder(params.concertName, true);
     res = await uploadIntoFolder(targetFolder);
   }
@@ -1264,21 +1385,32 @@ export async function downloadDriveImageAsBlob(fileId: string): Promise<Blob> {
 export async function listDriveFolderImages(
   concertName?: string
 ): Promise<{ folder: DriveImageFolderInfo; images: DriveUploadedImage[] }> {
-  const folder = await ensureDriveImageFolder(concertName, false);
-  const escapedId = folder.id.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-  const url = new URL('https://www.googleapis.com/drive/v3/files');
-  url.searchParams.set(
-    'q',
-    `'${escapedId}' in parents and trashed = false and mimeType contains 'image/'`
-  );
-  url.searchParams.set('orderBy', 'modifiedTime desc');
-  url.searchParams.set('pageSize', '50');
-  url.searchParams.set(
-    'fields',
-    'files(id,name,mimeType,webViewLink,thumbnailLink,modifiedTime,size)'
-  );
+  const fetchListForFolder = async (folder: DriveImageFolderInfo): Promise<Response> => {
+    const escapedId = folder.id.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    const url = new URL('https://www.googleapis.com/drive/v3/files');
+    url.searchParams.set(
+      'q',
+      `'${escapedId}' in parents and trashed = false and mimeType contains 'image/'`
+    );
+    url.searchParams.set('orderBy', 'modifiedTime desc');
+    url.searchParams.set('pageSize', '50');
+    url.searchParams.set(
+      'fields',
+      'files(id,name,mimeType,webViewLink,thumbnailLink,modifiedTime,size)'
+    );
+    return driveAuthorizedFetch(url.toString(), { method: 'GET' });
+  };
 
-  const res = await driveAuthorizedFetch(url.toString(), { method: 'GET' });
+  let folder = await ensureDriveImageFolder(concertName, false);
+  let res = await fetchListForFolder(folder);
+
+  if (res.status === 404) {
+    console.warn('[Google Drive] Cached image folder returned 404 during listing; refreshing folder cache.');
+    clearAllFolderCaches();
+    folder = await ensureDriveImageFolder(concertName, true);
+    res = await fetchListForFolder(folder);
+  }
+
   if (!res.ok) {
     throw new Error(await parseGoogleApiError(res));
   }
@@ -1305,8 +1437,13 @@ function dataUrlToBlobSync(dataUrl: string): { blob: Blob; mimeType: string; ext
   const match = dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
   if (!match) return null;
   const mimeType = match[1].toLowerCase();
-  const b64 = match[2];
-  const binaryStr = atob(b64);
+  let binaryStr: string;
+  try {
+    binaryStr = atob(match[2].replace(/\s+/g, ''));
+  } catch (err) {
+    console.error('[Google Drive] Skipping malformed Base64 image during Drive offload:', err);
+    return null;
+  }
   const bytes = new Uint8Array(binaryStr.length);
   for (let i = 0; i < binaryStr.length; i++) {
     bytes[i] = binaryStr.charCodeAt(i);

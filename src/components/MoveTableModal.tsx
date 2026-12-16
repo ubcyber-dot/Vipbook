@@ -493,7 +493,7 @@ export const MoveTableModal: React.FC<MoveTableModalProps> = ({
                         const emptyInZone = records.filter(
                           (r) =>
                             r.categoryId === cat.id &&
-                            !r.isBooked &&
+                            !isActiveBookedSeat(r) &&
                             r.id !== sourceId
                         ).length;
                         return (
@@ -569,6 +569,7 @@ export const MoveTableModal: React.FC<MoveTableModalProps> = ({
                           {filteredTargetSeats.map((seat) => {
                             const zoneColor = categoryColorMap[seat.categoryId] || '#2563EB';
                             const isSelected = seat.id === targetId;
+                            const seatIsBooked = isActiveBookedSeat(seat);
                             return (
                               <button
                                 key={seat.id}
@@ -576,7 +577,7 @@ export const MoveTableModal: React.FC<MoveTableModalProps> = ({
                                 onClick={() => setTargetId(seat.id)}
                                 className={`text-left p-2.5 rounded-xl border-2 transition-all flex flex-col justify-between gap-1.5 cursor-pointer ${
                                   isSelected
-                                    ? seat.isBooked
+                                    ? seatIsBooked
                                       ? 'bg-amber-50 border-amber-500 ring-2 ring-amber-200 shadow-xs'
                                       : 'bg-emerald-50 border-emerald-600 ring-2 ring-emerald-200 shadow-xs'
                                     : 'bg-white border-slate-200 hover:border-slate-400'
@@ -597,7 +598,7 @@ export const MoveTableModal: React.FC<MoveTableModalProps> = ({
                                   </span>
                                 </div>
 
-                                {seat.isBooked ? (
+                                {seatIsBooked ? (
                                   <div className="space-y-0.5">
                                     <p className="text-[11px] font-bold text-slate-800 truncate">
                                       {seat.fullName || 'จองแล้ว'}
@@ -775,7 +776,7 @@ export const MoveTableModal: React.FC<MoveTableModalProps> = ({
                                 โซน {targetSeat.categoryName}
                               </span>
                             </div>
-                            {targetSeat.isBooked ? (
+                            {isActiveBookedSeat(targetSeat) ? (
                               <span className="text-xs font-mono font-bold text-slate-700">
                                 {formatBaht(
                                   targetSeat.transferAmount,
@@ -796,7 +797,7 @@ export const MoveTableModal: React.FC<MoveTableModalProps> = ({
                               </span>
                             )}
                           </p>
-                          {targetSeat.isBooked && (
+                          {isActiveBookedSeat(targetSeat) && (
                             <p className="text-[11px] text-amber-800 font-medium">
                               ผู้จองโต๊ะนี้จะถูกสลับไปอยู่ที่โต๊ะ {sourceSeat?.tableNumber || '...'} โดยข้อมูลครบถ้วน
                             </p>

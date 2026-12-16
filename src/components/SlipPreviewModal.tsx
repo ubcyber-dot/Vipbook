@@ -113,6 +113,7 @@ export const SlipPreviewModal: React.FC<SlipPreviewModalProps> = ({
   const [driveBlobUrl, setDriveBlobUrl] = useState<string | null>(null);
   const [isLoadingDriveBlob, setIsLoadingDriveBlob] = useState<boolean>(false);
   const [isUploadingReplacement, setIsUploadingReplacement] = useState<boolean>(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
 
   const safeSlipUrl = useMemo(
     () => sanitizeSafeUrl(preview?.slipUrl || ''),
@@ -129,6 +130,7 @@ export const SlipPreviewModal: React.FC<SlipPreviewModalProps> = ({
   useEffect(() => {
     setZoom(1);
     setRotation(0);
+    setUploadError(null);
 
     let revoked = false;
     let createdObjectUrl: string | null = null;
@@ -146,8 +148,12 @@ export const SlipPreviewModal: React.FC<SlipPreviewModalProps> = ({
           setDriveBlobUrl(createdObjectUrl);
           setImgStage('driveBlob');
         })
-        .catch(() => {
+        .catch((err) => {
           if (revoked) return;
+          console.warn(
+            `[SlipPreviewModal] Authenticated Drive blob fetch failed for file ${candidates.driveFileId}; falling back to primary URL:`,
+            err
+          );
           setImgStage('primary');
         })
         .finally(() => {
@@ -183,8 +189,8 @@ export const SlipPreviewModal: React.FC<SlipPreviewModalProps> = ({
 
   const accentColor = preview.accentColor || '#1E293B';
   const currentImgSrc =
-    imgStage === 'driveBlob' && driveBlobUrl
-      ? driveBlobUrl
+    imgStage === 'driveBlob'
+      ? driveBlobUrl || ''
       : imgStage === 'fallback' && candidates.fallbackImgUrl
       ? candidates.fallbackImgUrl
       : candidates.primaryImgUrl;
@@ -205,6 +211,7 @@ export const SlipPreviewModal: React.FC<SlipPreviewModalProps> = ({
     const file = e.target.files?.[0];
     if (!file || !preview.onReplaceSlipUrl) return;
     setIsUploadingReplacement(true);
+    setUploadError(null);
     try {
       const uploaded = await uploadImageWithDriveFallback(file, {
         concertName: preview.concertName,
@@ -213,6 +220,11 @@ export const SlipPreviewModal: React.FC<SlipPreviewModalProps> = ({
       preview.onReplaceSlipUrl(uploaded.url, uploaded.fileId);
     } catch (err) {
       console.error('Failed to process replacement slip image:', err);
+      setUploadError(
+        err instanceof Error
+          ? err.message
+          : 'ไม่สามารถอัปโหลดรูปสลิปใหม่ได้ กรุณาลองอีกครั้ง'
+      );
     } finally {
       setIsUploadingReplacement(false);
       e.target.value = '';
@@ -374,7 +386,13 @@ export const SlipPreviewModal: React.FC<SlipPreviewModalProps> = ({
               <button
                 type="button"
                 onClick={() =>
-                  setImgStage((prev) => (prev === 'iframe' ? 'primary' : 'iframe'))
+                  setImgStage((prev) =>
+                    prev === 'iframe'
+                      ? driveBlobUrl
+                        ? 'driveBlob'
+                        : 'primary'
+                      : 'iframe'
+                  )
                 }
                 className="inline-flex items-center gap-1 px-2.5 py-1.5 text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg font-semibold cursor-pointer"
               >
@@ -385,9 +403,26 @@ export const SlipPreviewModal: React.FC<SlipPreviewModalProps> = ({
           </div>
         </div>
 
+        {uploadError && (
+          <div className="px-5 sm:px-6 py-2.5 bg-red-50 border-b border-red-200 text-red-700 text-xs font-semibold flex items-center justify-between gap-2">
+            <span className="flex items-center gap-1.5">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              {uploadError}
+            </span>
+            <button
+              type="button"
+              onClick={() => setUploadError(null)}
+              className="text-red-500 hover:text-red-800 cursor-pointer"
+              aria-label="ปิดข้อความแจ้งเตือน"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
         {/* Main Image Viewport */}
         <div className="flex-1 bg-slate-900/95 overflow-auto flex items-center justify-center p-4 sm:p-6 min-h-[340px] max-h-[65vh]">
-          {isLoadingDriveBlob ? (
+          {isLoadingDriveBlob || (imgStage === 'driveBlob' && !currentImgSrc) ? (
             <div className="flex flex-col items-center justify-center gap-3 text-white/90 py-10">
               <RefreshCw className="w-8 h-8 animate-spin text-emerald-400" />
               <p className="text-xs font-bold">กำลังโหลดรูปภาพจากโฟลเดอร์ Google Drive...</p>

@@ -23,6 +23,7 @@ export interface SheetColumnMap {
   noteIdx?: number;
   slipUrl2Idx?: number;
   paymentMethodIdx?: number;
+  barcodeCodeIdx?: number;
   headers: string[];
   matchedByHeader: boolean;
 }
@@ -55,6 +56,7 @@ export interface SeatRecord {
   isTicketCollected?: boolean;
   ticketCollectedAt?: string;
   note?: string;
+  barcodeCode?: string;
 }
 
 export interface CategorySheetResult {
@@ -199,6 +201,9 @@ export interface WalkInSaleRecord {
   slipUrl: string;
   slipFileId?: string;
   customerNote: string;
+  barcodeCode?: string;
+  isCheckedIn?: boolean;
+  checkedInAt?: string;
   createdAt: string;
 }
 

@@ -20,6 +20,8 @@ import {
   AlertCircle,
   CheckCircle2,
   Clock,
+  QrCode,
+  UserCheck,
 } from 'lucide-react';
 import { PaymentMethod, WalkInSaleRecord } from '../types/booking';
 import { parsePaymentMethod } from '../utils/excelTemplate';
@@ -31,16 +33,28 @@ import {
   parseBookingDay,
   toArabicDigits,
 } from '../utils/dateAndTable';
-import { DEFAULT_DRIVE_IMAGES_FOLDER_NAME, getDriveConnectionState } from '../services/googleDriveGis';
-import { formatBaht } from './BookingCard';
+import {
+  generate16DigitTicketCode,
+  getNextWalkInSequenceNumber,
+  getWalkInBarcodeCode,
+} from '../utils/ticketCode';
+import {
+  DEFAULT_DRIVE_IMAGES_FOLDER_NAME,
+  DriveConnectionState,
+  getDriveConnectionState,
+  subscribeDriveConnection,
+} from '../services/googleDriveGis';
+import { formatBaht, formatNowCheckInTimestamp } from './BookingCard';
 import { CustomAmountInput } from './CustomAmountInput';
 import { SlipPreviewModal, SlipPreviewData } from './SlipPreviewModal';
+import { TicketBarcodeQrCard } from './TicketBarcodeQrCard';
 
 interface WalkInSalesViewProps {
   walkInSales: WalkInSaleRecord[];
   concertName?: string;
   concertEventDate?: string;
   concertDefaultPrice?: number;
+  driveConnection?: DriveConnectionState;
   onAddWalkInSale: (sale: Omit<WalkInSaleRecord, 'id' | 'createdAt'>) => void;
   onUpdateWalkInSale: (sale: WalkInSaleRecord) => void;
   onDeleteWalkInSale: (saleId: string) => void;
@@ -69,11 +83,21 @@ export const WalkInSalesView: React.FC<WalkInSalesViewProps> = ({
   concertName,
   concertEventDate,
   concertDefaultPrice,
+  driveConnection,
   onAddWalkInSale,
   onUpdateWalkInSale,
   onDeleteWalkInSale,
   onOpenDriveModal,
 }) => {
+  const [internalDriveState, setInternalDriveState] = useState<DriveConnectionState>(() =>
+    getDriveConnectionState()
+  );
+
+  useEffect(() => {
+    if (driveConnection) return;
+    setInternalDriveState(getDriveConnectionState());
+    return subscribeDriveConnection((next) => setInternalDriveState(next));
+  }, [driveConnection]);
   // Fast POS Form State
   const [editingSaleId, setEditingSaleId] = useState<string | null>(null);
   const [quantityStr, setQuantityStr] = useState<string>('1');
@@ -102,6 +126,18 @@ export const WalkInSalesView: React.FC<WalkInSalesViewProps> = ({
   const [activeSlipTarget, setActiveSlipTarget] = useState<
     { type: 'draft' } | { type: 'record'; saleId: string } | null
   >(null);
+
+  // Barcode / QR Pass Modal State for Walk-in log items
+  const [activePassSaleId, setActivePassSaleId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!activePassSaleId) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setActivePassSaleId(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activePassSaleId]);
 
   useEffect(() => {
     if (!confirmDeleteId) return;
@@ -137,14 +173,14 @@ export const WalkInSalesView: React.FC<WalkInSalesViewProps> = ({
   }, [pricingMode, parsedAmountInput, parsedQty]);
 
   const todayIso = getTodayLocalIsoDateKey();
-  const driveState = getDriveConnectionState();
+  const driveState = driveConnection ?? internalDriveState;
 
   // Filtered sales for the live log
   const filteredSales = useMemo(() => {
     const q = toArabicDigits(searchQuery.trim()).toLowerCase();
     return walkInSales.filter((sale) => {
       if (selectedIsoDate) {
-        const parsedDay = parseBookingDay(sale.saleDate);
+        const parsedDay = parseBookingDay(sale.saleDate || sale.createdAt);
         if (parsedDay.isoDate !== selectedIsoDate) return false;
       }
       if (filterMethod !== 'all' && parsePaymentMethod(sale.paymentMethod) !== filterMethod) {
@@ -155,6 +191,7 @@ export const WalkInSalesView: React.FC<WalkInSalesViewProps> = ({
           sale.customerNote || '',
           sale.saleDate || '',
           sale.saleTime || '',
+          sale.barcodeCode || '',
           String(sale.totalAmount || 0),
           String(sale.quantity || 0),
           parsePaymentMethod(sale.paymentMethod) === 'cash' ? 'เงินสด cash' : 'เงินโอน transfer',
@@ -166,6 +203,24 @@ export const WalkInSalesView: React.FC<WalkInSalesViewProps> = ({
       return true;
     });
   }, [walkInSales, selectedIsoDate, filterMethod, searchQuery]);
+
+  const draftBarcodeCode = useMemo(() => {
+    if (editingSaleId) {
+      const existing = walkInSales.find((s) => s.id === editingSaleId);
+      if (existing) return getWalkInBarcodeCode(existing, 1);
+    }
+    const nextSeq = getNextWalkInSequenceNumber(walkInSales, saleDate);
+    return generate16DigitTicketCode({
+      dateStr: saleDate,
+      isWalkIn: true,
+      sequenceNumber: nextSeq,
+    });
+  }, [editingSaleId, walkInSales, saleDate]);
+
+  const activePassSale = useMemo(
+    () => walkInSales.find((s) => s.id === activePassSaleId) || null,
+    [walkInSales, activePassSaleId]
+  );
 
   // Overall Walk-in Summary for Active Concert
   const overallSummary = useMemo(() => {
@@ -179,8 +234,10 @@ export const WalkInSalesView: React.FC<WalkInSalesViewProps> = ({
     let transferOrders = 0;
 
     for (const s of walkInSales) {
-      const qty = Math.max(0, Number(s.quantity) || 0);
-      const amt = Math.max(0, Number(s.totalAmount) || 0);
+      const rawQty = Number(s.quantity);
+      const rawAmt = Number(s.totalAmount);
+      const qty = Number.isFinite(rawQty) && rawQty > 0 ? Math.floor(rawQty) : 0;
+      const amt = Number.isFinite(rawAmt) && rawAmt >= 0 ? rawAmt : 0;
       totalTickets += qty;
       totalRevenue += amt;
       if (parsePaymentMethod(s.paymentMethod) === 'cash') {
@@ -214,8 +271,10 @@ export const WalkInSalesView: React.FC<WalkInSalesViewProps> = ({
     let cash = 0;
     let transfer = 0;
     for (const s of filteredSales) {
-      const qty = Math.max(0, Number(s.quantity) || 0);
-      const amt = Math.max(0, Number(s.totalAmount) || 0);
+      const rawQty = Number(s.quantity);
+      const rawAmt = Number(s.totalAmount);
+      const qty = Number.isFinite(rawQty) && rawQty > 0 ? Math.floor(rawQty) : 0;
+      const amt = Number.isFinite(rawAmt) && rawAmt >= 0 ? rawAmt : 0;
       tickets += qty;
       total += amt;
       if (parsePaymentMethod(s.paymentMethod) === 'cash') {
@@ -262,7 +321,7 @@ export const WalkInSalesView: React.FC<WalkInSalesViewProps> = ({
         onUpdateWalkInSale({
           ...sale,
           slipUrl: newUrl,
-          slipFileId: newFileId ?? sale.slipFileId,
+          slipFileId: newFileId,
         }),
     };
   }, [
@@ -349,7 +408,17 @@ export const WalkInSalesView: React.FC<WalkInSalesViewProps> = ({
       return;
     }
 
-    if (amountInputStr.trim() === '' || !Number.isFinite(computedTotalAmount) || computedTotalAmount < 0) {
+    const cleanedAmountRaw = toArabicDigits(String(amountInputStr || ''))
+      .replace(/[,฿\s]|บาท/gi, '')
+      .trim();
+    const strictParsedAmount = cleanedAmountRaw === '' ? NaN : Number(cleanedAmountRaw);
+    if (
+      cleanedAmountRaw === '' ||
+      !Number.isFinite(strictParsedAmount) ||
+      strictParsedAmount < 0 ||
+      !Number.isFinite(computedTotalAmount) ||
+      computedTotalAmount < 0
+    ) {
       setFormError('กรุณาระบุราคาต่อใบหรือยอดเงินรวมที่ถูกต้อง (เช่น 10, 20, 50, 100)');
       return;
     }
@@ -379,6 +448,7 @@ export const WalkInSalesView: React.FC<WalkInSalesViewProps> = ({
           slipUrl: safeSlip,
           slipFileId: safeSlip ? slipFileId : undefined,
           customerNote: customerNote.trim(),
+          barcodeCode: existing.barcodeCode || draftBarcodeCode,
         });
         setSuccessFlash(
           `แก้ไขรายการขายบัตร Walk-in (${parsedQty} ใบ · ${formatBaht(computedTotalAmount)}) เรียบร้อยแล้ว`
@@ -397,9 +467,12 @@ export const WalkInSalesView: React.FC<WalkInSalesViewProps> = ({
         slipUrl: safeSlip,
         slipFileId: safeSlip ? slipFileId : undefined,
         customerNote: customerNote.trim(),
+        barcodeCode: draftBarcodeCode,
+        isCheckedIn: false,
+        checkedInAt: '',
       });
       setSuccessFlash(
-        `บันทึกขายบัตร Walk-in ${parsedQty} ใบ (${paymentMethod === 'cash' ? 'เงินสด' : 'เงินโอน'} · ${formatBaht(computedTotalAmount)}) แล้ว!`
+        `บันทึกขายบัตร Walk-in ${parsedQty} ใบ (${paymentMethod === 'cash' ? 'เงินสด' : 'เงินโอน'} · ${formatBaht(computedTotalAmount)}) · รหัส ${draftBarcodeCode} แล้ว!`
       );
       resetForm(true);
     }
@@ -734,7 +807,7 @@ export const WalkInSalesView: React.FC<WalkInSalesViewProps> = ({
                     <CalendarDays className="w-4 h-4 text-teal-700" />
                     <input
                       type="date"
-                      value=""
+                      value={parseBookingDay(saleDate).isoDate || ''}
                       onChange={(e) => {
                         const formatted = isoDateToThaiInputString(e.target.value);
                         if (formatted) setSaleDate(formatted);
@@ -832,6 +905,17 @@ export const WalkInSalesView: React.FC<WalkInSalesViewProps> = ({
                 <span>{formError}</span>
               </div>
             )}
+
+            {/* Live Walk-in Barcode & QR Code Preview (Zone 03) */}
+            <TicketBarcodeQrCard
+              code={draftBarcodeCode}
+              title={`บัตร Walk-in (${parsedQty || 1} ใบ)`}
+              subtitle={customerNote.trim() || 'ลูกค้าหน้างาน'}
+              badgeText={`Walk-in (03) · ${paymentMethod === 'cash' ? 'เงินสด' : 'เงินโอน'}`}
+              accentColor="#0D9488"
+              concertName={concertName}
+              compact
+            />
 
             <button
               type="submit"
@@ -966,8 +1050,9 @@ export const WalkInSalesView: React.FC<WalkInSalesViewProps> = ({
             </div>
           ) : (
             <div className="space-y-2.5 max-h-[620px] overflow-y-auto pr-1">
-              {filteredSales.map((sale) => {
+              {filteredSales.map((sale, idx) => {
                 const isCash = parsePaymentMethod(sale.paymentMethod) === 'cash';
+                const saleCode = getWalkInBarcodeCode(sale, idx + 1);
                 return (
                   <div
                     key={sale.id}
@@ -1027,6 +1112,42 @@ export const WalkInSalesView: React.FC<WalkInSalesViewProps> = ({
                           ? `ระบุยอดรวมตรง · เฉลี่ย ${formatBaht(sale.unitPrice)} / ใบ`
                           : `ราคาต่อใบ ${formatBaht(sale.unitPrice)} × ${sale.quantity} ใบ`}
                       </p>
+
+                      <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-mono font-bold bg-slate-100 text-slate-800 border border-slate-200 tabular-nums">
+                          <QrCode className="w-3 h-3 text-teal-600" />
+                          {saleCode}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setActivePassSaleId(sale.id)}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold bg-teal-50 hover:bg-teal-100 text-teal-800 border border-teal-200 cursor-pointer"
+                        >
+                          <QrCode className="w-3 h-3" />
+                          ดู Barcode/QR
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdateWalkInSale({
+                              ...sale,
+                              barcodeCode: saleCode,
+                              isCheckedIn: !sale.isCheckedIn,
+                              checkedInAt: !sale.isCheckedIn ? formatNowCheckInTimestamp() : '',
+                            })
+                          }
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold border cursor-pointer transition-colors ${
+                            sale.isCheckedIn
+                              ? 'bg-sky-600 text-white border-sky-700'
+                              : 'bg-slate-50 hover:bg-sky-50 text-slate-700 border-slate-200'
+                          }`}
+                        >
+                          <UserCheck className="w-3 h-3" />
+                          {sale.isCheckedIn
+                            ? `เช็คอินแล้ว${sale.checkedInAt ? ` (${sale.checkedInAt})` : ''}`
+                            : 'เช็คอินบัตร'}
+                        </button>
+                      </div>
                     </div>
 
                     <div className="flex items-center gap-3 shrink-0">
@@ -1088,6 +1209,89 @@ export const WalkInSalesView: React.FC<WalkInSalesViewProps> = ({
         preview={activeSlipPreview}
         onClose={() => setActiveSlipTarget(null)}
       />
+
+      {/* Walk-in Barcode & QR Pass Modal */}
+      {activePassSale && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65 backdrop-blur-xs"
+          onClick={() => setActivePassSaleId(null)}
+        >
+          <div
+            className="w-full max-w-2xl bg-white rounded-2xl border-2 border-teal-500 shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3.5 bg-teal-600 text-white flex items-center justify-between gap-3">
+              <div>
+                <h3 className="text-base font-extrabold">
+                  บัตร Walk-in QR Code &amp; Barcode ({activePassSale.quantity} ใบ)
+                </h3>
+                <p className="text-xs text-teal-50">
+                  {activePassSale.customerNote || 'ลูกค้าหน้างาน'} ·{' '}
+                  {formatBaht(activePassSale.totalAmount)} (
+                  {parsePaymentMethod(activePassSale.paymentMethod) === 'cash'
+                    ? 'เงินสด'
+                    : 'เงินโอน'}
+                  )
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActivePassSaleId(null)}
+                aria-label="ปิดหน้าต่าง"
+                className="p-1.5 rounded-lg bg-white/15 hover:bg-white/25 text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-4">
+              <TicketBarcodeQrCard
+                code={getWalkInBarcodeCode(activePassSale, 1)}
+                title={`บัตร Walk-in (${activePassSale.quantity} ใบ)`}
+                subtitle={activePassSale.customerNote || 'ลูกค้าหน้างาน'}
+                badgeText={`Walk-in (03) · ${
+                  parsePaymentMethod(activePassSale.paymentMethod) === 'cash'
+                    ? 'เงินสด'
+                    : 'เงินโอน'
+                }`}
+                accentColor="#0D9488"
+                concertName={concertName}
+              />
+              <div className="flex items-center justify-between gap-3 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateWalkInSale({
+                      ...activePassSale,
+                      barcodeCode: getWalkInBarcodeCode(activePassSale, 1),
+                      isCheckedIn: !activePassSale.isCheckedIn,
+                      checkedInAt: !activePassSale.isCheckedIn
+                        ? formatNowCheckInTimestamp()
+                        : '',
+                    })
+                  }
+                  className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold cursor-pointer transition-colors ${
+                    activePassSale.isCheckedIn
+                      ? 'bg-sky-600 text-white'
+                      : 'bg-slate-900 hover:bg-slate-800 text-white'
+                  }`}
+                >
+                  <UserCheck className="w-4 h-4" />
+                  {activePassSale.isCheckedIn
+                    ? `เช็คอินแล้ว (${activePassSale.checkedInAt || ''})`
+                    : 'ยืนยันเช็คอินบัตร Walk-in นี้'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActivePassSaleId(null)}
+                  className="px-4 py-2 rounded-xl text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 cursor-pointer"
+                >
+                  ปิดหน้าต่าง
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

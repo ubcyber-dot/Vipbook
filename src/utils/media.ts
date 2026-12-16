@@ -107,7 +107,13 @@ function dataUrlToBlob(dataUrl: string): { blob: Blob; mimeType: string; ext: st
     throw new Error('ข้อมูลรูปภาพไม่ถูกต้อง');
   }
   const mimeType = match[1].toLowerCase();
-  const binaryStr = atob(match[2]);
+  let binaryStr: string;
+  try {
+    binaryStr = atob(match[2].replace(/\s+/g, ''));
+  } catch (err) {
+    console.error('[media] Malformed Base64 image data:', err);
+    throw new Error('ข้อมูล Base64 ของรูปภาพเสียหาย ไม่สามารถแปลงไฟล์ได้');
+  }
   const bytes = new Uint8Array(binaryStr.length);
   for (let i = 0; i < binaryStr.length; i++) {
     bytes[i] = binaryStr.charCodeAt(i);

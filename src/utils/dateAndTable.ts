@@ -507,6 +507,19 @@ export function matchesSeatSearchQuery(seat: SeatRecord, rawQuery: string): bool
     return true;
   }
 
+  // 16-digit Barcode / QR Code matching
+  if (seat.barcodeCode) {
+    const cleanBarcode = toArabicDigits(seat.barcodeCode).replace(/\D+/g, '');
+    const cleanQueryDigits = toArabicDigits(trimmed).replace(/\D+/g, '');
+    if (
+      cleanBarcode &&
+      ((cleanQueryDigits.length >= 6 && cleanBarcode.includes(cleanQueryDigits)) ||
+        cleanBarcode === cleanQueryDigits)
+    ) {
+      return true;
+    }
+  }
+
   return false;
 }
 

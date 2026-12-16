@@ -30,6 +30,9 @@ import {
   CalendarDays,
   Banknote,
   Landmark,
+  CheckSquare,
+  Check,
+  Minus,
 } from 'lucide-react';
 import {
   CategoryConfig,
@@ -56,6 +59,7 @@ import { formatPercent } from './DashboardView';
 import { SeatDetailModal } from './SeatDetailModal';
 import { SlipPreviewModal, SlipPreviewData } from './SlipPreviewModal';
 import { AddTableModal } from './AddTableModal';
+import { ConfirmDeleteTablesModal } from './ConfirmDeleteTablesModal';
 import { DailyBookingStatusSection } from './DailyBookingStatusSection';
 import { CustomAmountInput } from './CustomAmountInput';
 import {
@@ -63,8 +67,20 @@ import {
   getTodayThaiDateString,
   hasValidTransferDate,
   isActiveBookedSeat,
+  isCancelledStatusText,
   matchesSeatSearchQuery,
+  toArabicDigits,
 } from '../utils/dateAndTable';
+
+function safeMoney(val: unknown): number {
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 0 ? n : 0;
+}
+
+function safeQty(val: unknown): number {
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0;
+}
 
 interface BackOfficeViewProps {
   records: SeatRecord[];
@@ -83,6 +99,7 @@ interface BackOfficeViewProps {
   onAddRecord: (categoryId: string, record: SeatRecord) => void;
   onAddMultipleRecords?: (categoryId: string, records: SeatRecord[]) => void;
   onDeleteRecord: (recordId: string) => void;
+  onDeleteMultipleRecords?: (recordIds: string[]) => void;
   onRequestMoveTable?: (record?: SeatRecord) => void;
   onExportExcel: () => void;
   driveConnection: DriveConnectionState;
@@ -124,6 +141,7 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
   onAddRecord,
   onAddMultipleRecords,
   onDeleteRecord,
+  onDeleteMultipleRecords,
   onRequestMoveTable,
   onExportExcel,
   driveConnection,
@@ -147,7 +165,7 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
   const [incCategory, setIncCategory] = useState<IncomeCategoryId>('sponsor');
   const [incPaymentMethod, setIncPaymentMethod] = useState<PaymentMethod>('transfer');
   const [incAmountStr, setIncAmountStr] = useState('');
-  const [incDate, setIncDate] = useState(() => new Date().toLocaleDateString('th-TH'));
+  const [incDate, setIncDate] = useState(() => getTodayThaiDateString());
   const [incPayer, setIncPayer] = useState('');
   const [incReceiptUrl, setIncReceiptUrl] = useState('');
   const [incReceiptFileId, setIncReceiptFileId] = useState<string | undefined>(undefined);
@@ -162,7 +180,7 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
   const [expTitle, setExpTitle] = useState('');
   const [expCategory, setExpCategory] = useState<ExpenseCategoryId>('food');
   const [expAmountStr, setExpAmountStr] = useState('');
-  const [expDate, setExpDate] = useState(() => new Date().toLocaleDateString('th-TH'));
+  const [expDate, setExpDate] = useState(() => getTodayThaiDateString());
   const [expPayee, setExpPayee] = useState('');
   const [expReceiptUrl, setExpReceiptUrl] = useState('');
   const [expReceiptFileId, setExpReceiptFileId] = useState<string | undefined>(undefined);
@@ -174,7 +192,10 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
   // Inline 2-click Delete Confirmation States (prevents accidental single-click data loss)
   const [confirmDeleteIncomeId, setConfirmDeleteIncomeId] = useState<string | null>(null);
   const [confirmDeleteExpenseId, setConfirmDeleteExpenseId] = useState<string | null>(null);
-  const [confirmDeleteSeatId, setConfirmDeleteSeatId] = useState<string | null>(null);
+
+  // Multi-select & Confirm Delete Tables Modal State
+  const [selectedSeatIds, setSelectedSeatIds] = useState<string[]>([]);
+  const [pendingDeleteSeatIds, setPendingDeleteSeatIds] = useState<string[] | null>(null);
 
   // Table Manager State
   const [tableFilterCat, setTableFilterCat] = useState<string>('all');
@@ -221,12 +242,6 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
     return () => window.clearTimeout(t);
   }, [confirmDeleteExpenseId]);
 
-  useEffect(() => {
-    if (!confirmDeleteSeatId) return;
-    const t = window.setTimeout(() => setConfirmDeleteSeatId(null), 4000);
-    return () => window.clearTimeout(t);
-  }, [confirmDeleteSeatId]);
-
   const categoryColorMap = useMemo(() => {
     const map: Record<string, string> = {};
     for (const c of categories) {
@@ -239,6 +254,24 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
     () => records.find((r) => r.id === activeEditSeatId) || null,
     [records, activeEditSeatId]
   );
+
+  const validRecordIdSet = useMemo(() => new Set(records.map((r) => r.id)), [records]);
+
+  const effectiveSelectedSeatIds = useMemo(
+    () => selectedSeatIds.filter((id) => validRecordIdSet.has(id)),
+    [selectedSeatIds, validRecordIdSet]
+  );
+
+  const selectedSeatIdSet = useMemo(
+    () => new Set(effectiveSelectedSeatIds),
+    [effectiveSelectedSeatIds]
+  );
+
+  const pendingDeleteTables = useMemo(() => {
+    if (!pendingDeleteSeatIds || pendingDeleteSeatIds.length === 0) return [];
+    const targetSet = new Set(pendingDeleteSeatIds);
+    return records.filter((r) => targetSet.has(r.id));
+  }, [pendingDeleteSeatIds, records]);
 
   // Derive activeSlipPreview dynamically from live records/incomes/expenses so toggling Paid or replacing slip never uses stale closures!
   const activeSlipPreview: SlipPreviewData | null = useMemo(() => {
@@ -253,7 +286,11 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
         accentColor: '#059669',
         amountText: incAmountStr ? `${incAmountStr} บาท` : undefined,
         dateText: incDate,
-        onReplaceSlipUrl: (newUrl) => setIncReceiptUrl(newUrl),
+        concertName,
+        onReplaceSlipUrl: (newUrl, newFileId) => {
+          setIncReceiptUrl(newUrl);
+          setIncReceiptFileId(newFileId);
+        },
       };
     }
 
@@ -269,10 +306,12 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
         accentColor: catOpt?.colorHex || '#059669',
         amountText: formatBaht(inc.amount),
         dateText: inc.incomeDate || '-',
-        onReplaceSlipUrl: (newUrl) =>
+        concertName,
+        onReplaceSlipUrl: (newUrl, newFileId) =>
           onUpdateIncome({
             ...inc,
             receiptUrl: newUrl,
+            receiptFileId: newFileId,
           }),
       };
     }
@@ -286,7 +325,11 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
         accentColor: '#0F172A',
         amountText: expAmountStr ? `${expAmountStr} บาท` : undefined,
         dateText: expDate,
-        onReplaceSlipUrl: (newUrl) => setExpReceiptUrl(newUrl),
+        concertName,
+        onReplaceSlipUrl: (newUrl, newFileId) => {
+          setExpReceiptUrl(newUrl);
+          setExpReceiptFileId(newFileId);
+        },
       };
     }
 
@@ -302,10 +345,12 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
         accentColor: catOpt?.colorHex || '#0F172A',
         amountText: formatBaht(exp.amount),
         dateText: exp.expenseDate || '-',
-        onReplaceSlipUrl: (newUrl) =>
+        concertName,
+        onReplaceSlipUrl: (newUrl, newFileId) =>
           onUpdateExpense({
             ...exp,
             receiptUrl: newUrl,
+            receiptFileId: newFileId,
           }),
       };
     }
@@ -326,6 +371,7 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
       amountText: formatBaht(seat.transferAmount, seat.rawTransferAmount),
       dateText: seat.transferDate || '-',
       isPaid: seat.isPaid,
+      concertName,
       onTogglePaid: () => {
         const nextPaid = !seat.isPaid;
         onUpdateRecord(
@@ -337,10 +383,12 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
           })
         );
       },
-      onReplaceSlipUrl: (newUrl) => {
+      onReplaceSlipUrl: (newUrl, newFileId) => {
         onUpdateRecord(
           buildUpdatedSeatRecord(seat, {
-            ...(activeSlipTarget.slot === 1 ? { slipUrl: newUrl } : { slipUrl2: newUrl }),
+            ...(activeSlipTarget.slot === 1
+              ? { slipUrl: newUrl, slipFileId: newFileId }
+              : { slipUrl2: newUrl, slipFileId2: newFileId }),
             ...(newUrl ? { transferDate: ensureTodayBookingDate(seat.transferDate) } : {}),
           })
         );
@@ -352,6 +400,7 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
     incomes,
     expenses,
     categoryColorMap,
+    concertName,
     incReceiptUrl,
     incTitle,
     incCategory,
@@ -370,29 +419,42 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
 
   // Financial Calculations (Seat Bookings + Walk-in Ticket Sales + Additional Back-Office Incomes)
   const financialStats = useMemo(() => {
-    const seatPaidIncome = records
+    const activeCatIdSet = new Set(categories.map((c) => c.id));
+    const validRecords = records.filter(
+      (r) =>
+        (activeCatIdSet.size === 0 || activeCatIdSet.has(r.categoryId)) &&
+        !isCancelledStatusText(r.rawPaidStatus)
+    );
+
+    const seatPaidIncome = validRecords
       .filter((r) => r.isPaid)
-      .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
-    const unpaidIncome = records
+      .reduce((sum, r) => sum + safeMoney(r.transferAmount), 0);
+    const unpaidIncome = validRecords
       .filter((r) => !r.isPaid)
-      .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
+      .reduce((sum, r) => sum + safeMoney(r.transferAmount), 0);
     const seatTotalIncome = seatPaidIncome + unpaidIncome;
 
     const walkInCash = walkInSales
       .filter((w) => parsePaymentMethod(w.paymentMethod) === 'cash')
-      .reduce((sum, w) => sum + (w.totalAmount || 0), 0);
+      .reduce((sum, w) => sum + safeMoney(w.totalAmount), 0);
     const walkInTransfer = walkInSales
       .filter((w) => parsePaymentMethod(w.paymentMethod) === 'transfer')
-      .reduce((sum, w) => sum + (w.totalAmount || 0), 0);
+      .reduce((sum, w) => sum + safeMoney(w.totalAmount), 0);
     const walkInTotal = walkInCash + walkInTransfer;
-    const walkInTicketCount = walkInSales.reduce((sum, w) => sum + (w.quantity || 0), 0);
+    const walkInTicketCount = walkInSales.reduce((sum, w) => sum + safeQty(w.quantity), 0);
+    const walkInCashTickets = walkInSales
+      .filter((w) => parsePaymentMethod(w.paymentMethod) === 'cash')
+      .reduce((sum, w) => sum + safeQty(w.quantity), 0);
+    const walkInTransferTickets = walkInSales
+      .filter((w) => parsePaymentMethod(w.paymentMethod) === 'transfer')
+      .reduce((sum, w) => sum + safeQty(w.quantity), 0);
 
     const otherIncomeCash = incomes
       .filter((i) => parsePaymentMethod(i.paymentMethod) === 'cash')
-      .reduce((sum, i) => sum + (i.amount || 0), 0);
+      .reduce((sum, i) => sum + safeMoney(i.amount), 0);
     const otherIncomeTransfer = incomes
       .filter((i) => parsePaymentMethod(i.paymentMethod) === 'transfer')
-      .reduce((sum, i) => sum + (i.amount || 0), 0);
+      .reduce((sum, i) => sum + safeMoney(i.amount), 0);
     const otherIncomeTotal = otherIncomeCash + otherIncomeTransfer;
     const otherIncomeCashCount = incomes.filter(
       (i) => parsePaymentMethod(i.paymentMethod) === 'cash'
@@ -404,37 +466,37 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
     const paidIncome = seatPaidIncome + walkInTotal + otherIncomeTotal;
     const totalIncome = seatTotalIncome + walkInTotal + otherIncomeTotal;
 
-    const seatCashTotal = records
+    const seatCashTotal = validRecords
       .filter((r) => parsePaymentMethod(r.paymentMethod) === 'cash')
-      .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
-    const seatCashPaid = records
+      .reduce((sum, r) => sum + safeMoney(r.transferAmount), 0);
+    const seatCashPaid = validRecords
       .filter((r) => r.isPaid && parsePaymentMethod(r.paymentMethod) === 'cash')
-      .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
-    const seatTransferTotal = records
+      .reduce((sum, r) => sum + safeMoney(r.transferAmount), 0);
+    const seatTransferTotal = validRecords
       .filter((r) => parsePaymentMethod(r.paymentMethod) === 'transfer')
-      .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
-    const seatTransferPaid = records
+      .reduce((sum, r) => sum + safeMoney(r.transferAmount), 0);
+    const seatTransferPaid = validRecords
       .filter((r) => r.isPaid && parsePaymentMethod(r.paymentMethod) === 'transfer')
-      .reduce((sum, r) => sum + (r.transferAmount || 0), 0);
+      .reduce((sum, r) => sum + safeMoney(r.transferAmount), 0);
 
     const cashTotalIncome = seatCashTotal + walkInCash + otherIncomeCash;
     const cashPaidIncome = seatCashPaid + walkInCash + otherIncomeCash;
     const transferTotalIncome = seatTransferTotal + walkInTransfer + otherIncomeTransfer;
     const transferPaidIncome = seatTransferPaid + walkInTransfer + otherIncomeTransfer;
 
-    const cashCount = records.filter(
+    const cashCount = validRecords.filter(
       (r) => isActiveBookedSeat(r) && parsePaymentMethod(r.paymentMethod) === 'cash'
     ).length;
-    const transferCount = records.filter(
+    const transferCount = validRecords.filter(
       (r) => isActiveBookedSeat(r) && parsePaymentMethod(r.paymentMethod) === 'transfer'
     ).length;
 
-    const totalExpense = expenses.reduce((sum, e) => sum + (e.amount || 0), 0);
+    const totalExpense = expenses.reduce((sum, e) => sum + safeMoney(e.amount), 0);
     const netProfit = paidIncome - totalExpense;
 
     const byIncomeCategory = INCOME_CATEGORY_OPTIONS.map((opt) => {
       const items = incomes.filter((i) => i.category === opt.id);
-      const sum = items.reduce((acc, i) => acc + (i.amount || 0), 0);
+      const sum = items.reduce((acc, i) => acc + safeMoney(i.amount), 0);
       return {
         ...opt,
         count: items.length,
@@ -444,7 +506,7 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
 
     const byExpenseCategory = EXPENSE_CATEGORY_OPTIONS.map((opt) => {
       const items = expenses.filter((e) => e.category === opt.id);
-      const sum = items.reduce((acc, e) => acc + (e.amount || 0), 0);
+      const sum = items.reduce((acc, e) => acc + safeMoney(e.amount), 0);
       return {
         ...opt,
         count: items.length,
@@ -459,6 +521,8 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
       walkInCash,
       walkInTransfer,
       walkInTicketCount,
+      walkInCashTickets,
+      walkInTransferTickets,
       otherIncomeTotal,
       otherIncomeCash,
       otherIncomeTransfer,
@@ -478,7 +542,7 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
       byIncomeCategory,
       byExpenseCategory,
     };
-  }, [records, walkInSales, incomes, expenses]);
+  }, [records, categories, walkInSales, incomes, expenses]);
 
   // Filtered Additional Incomes
   const filteredIncomes = useMemo(() => {
@@ -492,9 +556,9 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
         return false;
       }
       if (q) {
-        const matchTitle = inc.title.toLowerCase().includes(q);
-        const matchPayer = inc.payerOrNote.toLowerCase().includes(q);
-        const matchCat = inc.categoryLabel.toLowerCase().includes(q);
+        const matchTitle = String(inc.title || '').toLowerCase().includes(q);
+        const matchPayer = String(inc.payerOrNote || '').toLowerCase().includes(q);
+        const matchCat = String(inc.categoryLabel || '').toLowerCase().includes(q);
         if (!matchTitle && !matchPayer && !matchCat) return false;
       }
       return true;
@@ -507,9 +571,9 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
     return expenses.filter((e) => {
       if (expenseFilterCat !== 'all' && e.category !== expenseFilterCat) return false;
       if (q) {
-        const matchTitle = e.title.toLowerCase().includes(q);
-        const matchPayee = e.payeeOrNote.toLowerCase().includes(q);
-        const matchCat = e.categoryLabel.toLowerCase().includes(q);
+        const matchTitle = String(e.title || '').toLowerCase().includes(q);
+        const matchPayee = String(e.payeeOrNote || '').toLowerCase().includes(q);
+        const matchCat = String(e.categoryLabel || '').toLowerCase().includes(q);
         if (!matchTitle && !matchPayee && !matchCat) return false;
       }
       return true;
@@ -548,7 +612,7 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
     setIncCategory('sponsor');
     setIncPaymentMethod('transfer');
     setIncAmountStr('');
-    setIncDate(new Date().toLocaleDateString('th-TH'));
+    setIncDate(getTodayThaiDateString());
     setIncPayer('');
     setIncReceiptUrl('');
     setIncReceiptFileId(undefined);
@@ -565,7 +629,9 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
       return;
     }
 
-    const cleanedAmountStr = String(incAmountStr).replace(/[,฿\s]|บาท/gi, '').trim();
+    const cleanedAmountStr = toArabicDigits(String(incAmountStr))
+      .replace(/[,฿\s]|บาท/gi, '')
+      .trim();
     const numericAmount = cleanedAmountStr === '' ? NaN : Number(cleanedAmountStr);
     if (!Number.isFinite(numericAmount) || numericAmount < 0) {
       setIncFormError('กรุณาระบุจำนวนเงินที่ถูกต้อง (ตัวเลขตั้งแต่ 0 ขึ้นไป)');
@@ -591,7 +657,7 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
           categoryLabel,
           paymentMethod: incPaymentMethod,
           amount: numericAmount,
-          incomeDate: incDate.trim() || new Date().toLocaleDateString('th-TH'),
+          incomeDate: incDate.trim() || getTodayThaiDateString(),
           payerOrNote: incPayer.trim(),
           receiptUrl: sanitizedReceipt,
           receiptFileId: sanitizedReceipt ? incReceiptFileId : undefined,
@@ -604,7 +670,7 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
         categoryLabel,
         paymentMethod: incPaymentMethod,
         amount: numericAmount,
-        incomeDate: incDate.trim() || new Date().toLocaleDateString('th-TH'),
+        incomeDate: incDate.trim() || getTodayThaiDateString(),
         payerOrNote: incPayer.trim(),
         receiptUrl: sanitizedReceipt,
         receiptFileId: sanitizedReceipt ? incReceiptFileId : undefined,
@@ -664,7 +730,7 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
     setExpTitle('');
     setExpCategory('food');
     setExpAmountStr('');
-    setExpDate(new Date().toLocaleDateString('th-TH'));
+    setExpDate(getTodayThaiDateString());
     setExpPayee('');
     setExpReceiptUrl('');
     setExpReceiptFileId(undefined);
@@ -681,7 +747,9 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
       return;
     }
 
-    const cleanedAmountStr = String(expAmountStr).replace(/[,฿\s]|บาท/gi, '').trim();
+    const cleanedAmountStr = toArabicDigits(String(expAmountStr))
+      .replace(/[,฿\s]|บาท/gi, '')
+      .trim();
     const numericAmount = cleanedAmountStr === '' ? NaN : Number(cleanedAmountStr);
     if (!Number.isFinite(numericAmount) || numericAmount < 0) {
       setExpFormError('กรุณาระบุจำนวนเงินที่ถูกต้อง (ตัวเลขตั้งแต่ 0 ขึ้นไป)');
@@ -706,7 +774,7 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
           category: expCategory,
           categoryLabel,
           amount: numericAmount,
-          expenseDate: expDate.trim() || new Date().toLocaleDateString('th-TH'),
+          expenseDate: expDate.trim() || getTodayThaiDateString(),
           payeeOrNote: expPayee.trim(),
           receiptUrl: sanitizedReceipt,
           receiptFileId: sanitizedReceipt ? expReceiptFileId : undefined,
@@ -718,7 +786,7 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
         category: expCategory,
         categoryLabel,
         amount: numericAmount,
-        expenseDate: expDate.trim() || new Date().toLocaleDateString('th-TH'),
+        expenseDate: expDate.trim() || getTodayThaiDateString(),
         payeeOrNote: expPayee.trim(),
         receiptUrl: sanitizedReceipt,
         receiptFileId: sanitizedReceipt ? expReceiptFileId : undefined,
@@ -753,15 +821,68 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
   };
 
   const handleDeleteSeatClick = (seatId: string) => {
-    if (confirmDeleteSeatId !== seatId) {
-      setConfirmDeleteSeatId(seatId);
+    setPendingDeleteSeatIds([seatId]);
+  };
+
+  const handleToggleSeatSelection = (seatId: string) => {
+    setSelectedSeatIds((prev) =>
+      prev.includes(seatId) ? prev.filter((id) => id !== seatId) : [...prev, seatId]
+    );
+  };
+
+  const filteredSeatIds = useMemo(() => filteredTables.map((s) => s.id), [filteredTables]);
+
+  const areAllFilteredSelected =
+    filteredTables.length > 0 &&
+    filteredTables.every((s) => selectedSeatIdSet.has(s.id));
+
+  const areSomeFilteredSelected =
+    !areAllFilteredSelected &&
+    filteredTables.some((s) => selectedSeatIdSet.has(s.id));
+
+  const handleToggleSelectAllFiltered = () => {
+    if (areAllFilteredSelected) {
+      const filteredSet = new Set(filteredSeatIds);
+      setSelectedSeatIds((prev) => prev.filter((id) => !filteredSet.has(id)));
+    } else {
+      setSelectedSeatIds((prev) => Array.from(new Set([...prev, ...filteredSeatIds])));
+    }
+  };
+
+  const unbookedFilteredIds = useMemo(
+    () => filteredTables.filter((s) => !isActiveBookedSeat(s)).map((s) => s.id),
+    [filteredTables]
+  );
+
+  const handleSelectUnbookedFiltered = () => {
+    if (unbookedFilteredIds.length === 0) return;
+    setSelectedSeatIds((prev) => Array.from(new Set([...prev, ...unbookedFilteredIds])));
+  };
+
+  const handleClearSeatSelection = () => {
+    setSelectedSeatIds([]);
+  };
+
+  const handleConfirmDeleteTables = () => {
+    if (!pendingDeleteSeatIds || pendingDeleteSeatIds.length === 0) return;
+    const deleteIds = pendingDeleteTables.map((t) => t.id);
+    if (deleteIds.length === 0) {
+      setPendingDeleteSeatIds(null);
       return;
     }
-    setConfirmDeleteSeatId(null);
-    if (activeEditSeatId === seatId) {
+    const deleteSet = new Set(deleteIds);
+    if (activeEditSeatId && deleteSet.has(activeEditSeatId)) {
       setActiveEditSeatId(null);
     }
-    onDeleteRecord(seatId);
+    if (onDeleteMultipleRecords) {
+      onDeleteMultipleRecords(deleteIds);
+    } else {
+      for (const id of deleteIds) {
+        onDeleteRecord(id);
+      }
+    }
+    setSelectedSeatIds((prev) => prev.filter((id) => !deleteSet.has(id)));
+    setPendingDeleteSeatIds(null);
   };
 
   const handleExpenseReceiptUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1042,6 +1163,9 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
             </p>
             <p className="text-xs text-blue-800/80 font-mono tabular-nums">
               {financialStats.transferCount} โต๊ะ
+              {financialStats.walkInTransferTickets > 0
+                ? ` + Walk-in ${financialStats.walkInTransferTickets} ใบ`
+                : ''}
               {financialStats.otherIncomeTransferCount > 0
                 ? ` + ${financialStats.otherIncomeTransferCount} รายรับอื่น`
                 : ''}
@@ -1064,6 +1188,9 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
             </p>
             <p className="text-xs text-emerald-800/80 font-mono tabular-nums">
               {financialStats.cashCount} โต๊ะ
+              {financialStats.walkInCashTickets > 0
+                ? ` + Walk-in ${financialStats.walkInCashTickets} ใบ`
+                : ''}
               {financialStats.otherIncomeCashCount > 0
                 ? ` + ${financialStats.otherIncomeCashCount} รายรับอื่น`
                 : ''}
@@ -1288,7 +1415,10 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
                   <input
                     type="text"
                     value={incReceiptUrl}
-                    onChange={(e) => setIncReceiptUrl(e.target.value)}
+                    onChange={(e) => {
+                      setIncReceiptUrl(e.target.value);
+                      setIncReceiptFileId(undefined);
+                    }}
                     placeholder="วาง URL สลิป หรือกดปุ่มแนบรูป..."
                     className="flex-1 min-w-0 px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:border-emerald-700 focus:outline-none"
                   />
@@ -1329,7 +1459,8 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
 
               <button
                 type="submit"
-                className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-bold text-white bg-emerald-700 hover:bg-emerald-800 rounded-xl transition-colors cursor-pointer"
+                disabled={isUploadingIncReceipt}
+                className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-bold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 rounded-xl transition-colors cursor-pointer"
               >
                 {editingIncomeId ? (
                   <>
@@ -1681,7 +1812,10 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
                   <input
                     type="text"
                     value={expReceiptUrl}
-                    onChange={(e) => setExpReceiptUrl(e.target.value)}
+                    onChange={(e) => {
+                      setExpReceiptUrl(e.target.value);
+                      setExpReceiptFileId(undefined);
+                    }}
                     placeholder="วาง URL ใบเสร็จ หรือกดปุ่มแนบรูป..."
                     className="flex-1 min-w-0 px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:border-slate-900 focus:outline-none"
                   />
@@ -1722,7 +1856,8 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
 
               <button
                 type="submit"
-                className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-bold text-white bg-slate-900 hover:bg-slate-800 rounded-xl transition-colors cursor-pointer"
+                disabled={isUploadingExpReceipt}
+                className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-bold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-xl transition-colors cursor-pointer"
               >
                 {editingExpenseId ? (
                   <>
@@ -2138,11 +2273,101 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
             </div>
           </div>
 
+          {/* Multi-Select & Bulk Delete Action Bar */}
+          {filteredTables.length > 0 && (
+            <div
+              className={`flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-xl border-2 transition-colors ${
+                effectiveSelectedSeatIds.length > 0
+                  ? 'bg-rose-50 border-rose-300'
+                  : 'bg-slate-50 border-slate-200'
+              }`}
+            >
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <CheckSquare
+                  className={`w-4 h-4 shrink-0 ${
+                    effectiveSelectedSeatIds.length > 0 ? 'text-rose-600' : 'text-slate-500'
+                  }`}
+                />
+                <span className="font-bold text-slate-800">
+                  {effectiveSelectedSeatIds.length > 0
+                    ? `เลือกโต๊ะไว้แล้ว ${effectiveSelectedSeatIds.length} โต๊ะ`
+                    : 'เลือกลบหลายโต๊ะพร้อมกัน:'}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleToggleSelectAllFiltered}
+                  className="px-2.5 py-1 rounded-lg text-xs font-bold bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 cursor-pointer transition-colors"
+                >
+                  {areAllFilteredSelected
+                    ? `ยกเลิกเลือกที่แสดง (${filteredTables.length})`
+                    : `เลือกทั้งหมดที่แสดง (${filteredTables.length})`}
+                </button>
+                {unbookedFilteredIds.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleSelectUnbookedFiltered}
+                    className="px-2.5 py-1 rounded-lg text-xs font-bold bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 cursor-pointer transition-colors"
+                  >
+                    เลือกเฉพาะโต๊ะว่าง ({unbookedFilteredIds.length})
+                  </button>
+                )}
+              </div>
+
+              {effectiveSelectedSeatIds.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleClearSeatSelection}
+                    className="px-3 py-1.5 rounded-lg text-xs font-bold bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 cursor-pointer transition-colors"
+                  >
+                    ล้างที่เลือก
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPendingDeleteSeatIds(effectiveSelectedSeatIds)}
+                    className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg text-xs font-extrabold text-white bg-rose-600 hover:bg-rose-700 shadow-2xs cursor-pointer transition-colors"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    ลบโต๊ะที่เลือก ({effectiveSelectedSeatIds.length} โต๊ะ)
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Table List */}
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="border-b border-slate-200 text-xs font-bold text-slate-500">
+                  <th className="py-3 px-2.5 w-10 text-center">
+                    <button
+                      type="button"
+                      onClick={handleToggleSelectAllFiltered}
+                      disabled={filteredTables.length === 0}
+                      title={
+                        areAllFilteredSelected
+                          ? 'ยกเลิกเลือกทั้งหมดที่แสดง'
+                          : 'เลือกทั้งหมดที่แสดง'
+                      }
+                      aria-label="เลือกโต๊ะทั้งหมดที่แสดง"
+                      className={`inline-flex items-center justify-center w-5 h-5 rounded border transition-colors cursor-pointer disabled:opacity-40 ${
+                        areAllFilteredSelected
+                          ? 'bg-rose-600 border-rose-600 text-white'
+                          : areSomeFilteredSelected
+                            ? 'bg-rose-100 border-rose-500 text-rose-700'
+                            : 'bg-white border-slate-300 text-transparent hover:border-slate-500'
+                      }`}
+                    >
+                      {areAllFilteredSelected ? (
+                        <Check className="w-3.5 h-3.5 stroke-[3]" />
+                      ) : areSomeFilteredSelected ? (
+                        <Minus className="w-3.5 h-3.5 stroke-[3]" />
+                      ) : (
+                        <Check className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                  </th>
                   <th className="py-3 px-3">โซน</th>
                   <th className="py-3 px-3">เลขโต๊ะ</th>
                   <th className="py-3 px-3">ชื่อ-นามสกุล ผู้จอง</th>
@@ -2160,13 +2385,33 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
               <tbody className="divide-y divide-slate-100 text-xs sm:text-sm">
                 {filteredTables.map((seat) => {
                   const zoneColor = categoryColorMap[seat.categoryId] || '#2563EB';
+                  const isSelected = selectedSeatIdSet.has(seat.id);
                   return (
                     <tr
                       key={seat.id}
                       className={`hover:bg-slate-50/80 transition-colors ${
-                        seat.isCheckedIn ? 'bg-sky-50/30' : ''
+                        isSelected
+                          ? 'bg-rose-50/75'
+                          : seat.isCheckedIn
+                            ? 'bg-sky-50/30'
+                            : ''
                       }`}
                     >
+                      <td className="py-3 px-2.5 text-center whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => handleToggleSeatSelection(seat.id)}
+                          aria-label={`เลือกโต๊ะ ${seat.tableNumber}`}
+                          aria-pressed={isSelected}
+                          className={`inline-flex items-center justify-center w-5 h-5 rounded border transition-colors cursor-pointer ${
+                            isSelected
+                              ? 'bg-rose-600 border-rose-600 text-white'
+                              : 'bg-white border-slate-300 text-transparent hover:border-rose-400'
+                          }`}
+                        >
+                          <Check className="w-3.5 h-3.5 stroke-[3]" />
+                        </button>
+                      </td>
                       <td className="py-3 px-3 whitespace-nowrap">
                         <span
                           className="px-2.5 py-1 rounded-md text-xs font-bold text-white"
@@ -2385,7 +2630,7 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
                             <Pencil className="w-3.5 h-3.5" />
                             แก้ไข
                           </button>
-                          {onRequestMoveTable && seat.isBooked && (
+                          {onRequestMoveTable && isActiveBookedSeat(seat) && (
                             <button
                               type="button"
                               onClick={() => onRequestMoveTable(seat)}
@@ -2396,7 +2641,7 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
                               ย้ายโต๊ะ
                             </button>
                           )}
-                          {seat.isBooked && (
+                          {isActiveBookedSeat(seat) && (
                             <button
                               type="button"
                               onClick={() =>
@@ -2409,7 +2654,9 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
                                     paymentMethod: 'transfer',
                                     transferDate: '',
                                     slipUrl: '',
+                                    slipFileId: undefined,
                                     slipUrl2: '',
+                                    slipFileId2: undefined,
                                     rawPaidStatus: 'FALSE',
                                     isPaid: false,
                                     isBooked: false,
@@ -2430,22 +2677,10 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
                           <button
                             type="button"
                             onClick={() => handleDeleteSeatClick(seat.id)}
-                            title={
-                              confirmDeleteSeatId === seat.id
-                                ? 'คลิกอีกครั้งเพื่อยืนยันการลบโต๊ะนี้'
-                                : 'ลบโต๊ะนี้'
-                            }
-                            className={`rounded-lg cursor-pointer transition-colors ${
-                              confirmDeleteSeatId === seat.id
-                                ? 'px-2.5 py-1 text-xs font-bold text-white bg-red-600 hover:bg-red-700'
-                                : 'p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50'
-                            }`}
+                            title="ลบโต๊ะนี้ (มีหน้าต่างยืนยัน)"
+                            className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer transition-colors"
                           >
-                            {confirmDeleteSeatId === seat.id ? (
-                              'ยืนยันลบ?'
-                            ) : (
-                              <Trash2 className="w-4 h-4" />
-                            )}
+                            <Trash2 className="w-4 h-4" />
                           </button>
                         </div>
                       </td>
@@ -2482,6 +2717,7 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
             : '#2563EB'
         }
         categoryColorMap={categoryColorMap}
+        concertName={concertName}
         concertDefaultPrice={concertDefaultPrice}
         onUpdateRecord={onUpdateRecord}
         onDeleteRecord={onDeleteRecord}
@@ -2507,6 +2743,7 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
           tableFilterCat !== 'all' ? tableFilterCat : categories[0]?.id
         }
         initialTransferDate={addTablePrefillDate}
+        concertName={concertName}
         concertDefaultPrice={concertDefaultPrice}
         onAddRecord={onAddRecord}
         onAddMultipleRecords={onAddMultipleRecords}
@@ -2514,6 +2751,16 @@ export const BackOfficeView: React.FC<BackOfficeViewProps> = ({
           setIsAddingTable(false);
           setAddTablePrefillDate(undefined);
         }}
+      />
+
+      {/* Confirm Delete Selected / Single Tables Modal */}
+      <ConfirmDeleteTablesModal
+        isOpen={Boolean(pendingDeleteSeatIds && pendingDeleteTables.length > 0)}
+        tables={pendingDeleteTables}
+        categoryColorMap={categoryColorMap}
+        concertName={concertName}
+        onConfirm={handleConfirmDeleteTables}
+        onCancel={() => setPendingDeleteSeatIds(null)}
       />
     </div>
   );

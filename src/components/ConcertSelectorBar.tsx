@@ -26,7 +26,12 @@ export const ConcertSelectorBar: React.FC<ConcertSelectorBarProps> = ({
   onOpenAddConcert,
   onOpenEditConcert,
 }) => {
-  const activeRecords = activeConcert.categoryResults.flatMap((c) => c.records || []);
+  const activeCategoryIds = new Set(
+    (activeConcert.categories || []).map((c) => c.id)
+  );
+  const activeRecords = (activeConcert.categoryResults || [])
+    .filter((c) => activeCategoryIds.size === 0 || activeCategoryIds.has(c.categoryId))
+    .flatMap((c) => c.records || []);
   const totalSeats = activeRecords.length;
   const bookedSeats = activeRecords.filter((r) => isActiveBookedSeat(r)).length;
 
@@ -53,7 +58,10 @@ export const ConcertSelectorBar: React.FC<ConcertSelectorBarProps> = ({
                 className="w-full appearance-none pl-3 pr-9 py-1.5 bg-slate-50 hover:bg-slate-100 border border-slate-300 rounded-lg text-sm font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 cursor-pointer transition-colors truncate"
               >
                 {concerts.map((concert) => {
-                  const recs = concert.categoryResults.flatMap((c) => c.records || []);
+                  const catIdSet = new Set((concert.categories || []).map((c) => c.id));
+                  const recs = (concert.categoryResults || [])
+                    .filter((c) => catIdSet.size === 0 || catIdSet.has(c.categoryId))
+                    .flatMap((c) => c.records || []);
                   const bCount = recs.filter((r) => isActiveBookedSeat(r)).length;
                   const datePart = concert.eventDate ? ` (${concert.eventDate})` : '';
                   return (

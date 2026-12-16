@@ -14,6 +14,9 @@ import {
   ArrowRightLeft,
   Banknote,
   Landmark,
+  Trash2,
+  CheckSquare,
+  Check,
 } from 'lucide-react';
 import { CategoryConfig, SeatRecord } from '../types/booking';
 import { buildUpdatedSeatRecord, parsePaymentMethod } from '../utils/excelTemplate';
@@ -21,6 +24,7 @@ import { formatNowCheckInTimestamp } from './BookingCard';
 import { formatPercent } from './DashboardView';
 import { SeatDetailModal } from './SeatDetailModal';
 import { AddTableModal } from './AddTableModal';
+import { ConfirmDeleteTablesModal } from './ConfirmDeleteTablesModal';
 import {
   getTodayThaiDateString,
   hasValidTransferDate,
@@ -34,9 +38,11 @@ interface SeatMapViewProps {
   initialCategoryFilter?: string;
   onUpdateRecord?: (updated: SeatRecord) => void;
   onDeleteRecord?: (recordId: string) => void;
+  onDeleteMultipleRecords?: (recordIds: string[]) => void;
   onAddRecord?: (categoryId: string, record: SeatRecord) => void;
   onAddMultipleRecords?: (categoryId: string, records: SeatRecord[]) => void;
   onRequestMoveTable?: (record?: SeatRecord) => void;
+  concertName?: string;
   concertDefaultPrice?: number;
 }
 
@@ -58,9 +64,11 @@ export const SeatMapView: React.FC<SeatMapViewProps> = ({
   initialCategoryFilter = 'all',
   onUpdateRecord,
   onDeleteRecord,
+  onDeleteMultipleRecords,
   onAddRecord,
   onAddMultipleRecords,
   onRequestMoveTable,
+  concertName,
   concertDefaultPrice,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
@@ -68,6 +76,11 @@ export const SeatMapView: React.FC<SeatMapViewProps> = ({
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [sortOrder, setSortOrder] = useState<SortOrder>('sheet');
   const [activeSeatId, setActiveSeatId] = useState<string | null>(null);
+
+  // Multi-select Bulk Delete Mode State
+  const [isSelectMode, setIsSelectMode] = useState(false);
+  const [selectedSeatIds, setSelectedSeatIds] = useState<string[]>([]);
+  const [isConfirmBulkDeleteOpen, setIsConfirmBulkDeleteOpen] = useState(false);
 
   // Add Table Modal State
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
@@ -185,6 +198,79 @@ export const SeatMapView: React.FC<SeatMapViewProps> = ({
     [records]
   );
 
+  const canBulkDelete = Boolean(onDeleteMultipleRecords || onDeleteRecord);
+
+  const validRecordIdSet = useMemo(() => new Set(records.map((r) => r.id)), [records]);
+
+  const effectiveSelectedSeatIds = useMemo(
+    () => selectedSeatIds.filter((id) => validRecordIdSet.has(id)),
+    [selectedSeatIds, validRecordIdSet]
+  );
+
+  const selectedSeatIdSet = useMemo(
+    () => new Set(effectiveSelectedSeatIds),
+    [effectiveSelectedSeatIds]
+  );
+
+  const selectedTables = useMemo(
+    () => records.filter((r) => selectedSeatIdSet.has(r.id)),
+    [records, selectedSeatIdSet]
+  );
+
+  const visibleFilteredSeats = useMemo(
+    () =>
+      visibleCategories.flatMap((cat) =>
+        filterAndSortRecords(records.filter((r) => r.categoryId === cat.id))
+      ),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [visibleCategories, records, searchQuery, statusFilter, sortOrder]
+  );
+
+  const unbookedVisibleIds = useMemo(
+    () => visibleFilteredSeats.filter((s) => !isActiveBookedSeat(s)).map((s) => s.id),
+    [visibleFilteredSeats]
+  );
+
+  const toggleSeatSelection = (seatId: string) => {
+    setSelectedSeatIds((prev) =>
+      prev.includes(seatId) ? prev.filter((id) => id !== seatId) : [...prev, seatId]
+    );
+  };
+
+  const toggleSelectGroup = (seatIds: string[]) => {
+    if (seatIds.length === 0) return;
+    const allSelected = seatIds.every((id) => selectedSeatIdSet.has(id));
+    if (allSelected) {
+      const groupSet = new Set(seatIds);
+      setSelectedSeatIds((prev) => prev.filter((id) => !groupSet.has(id)));
+    } else {
+      setSelectedSeatIds((prev) => Array.from(new Set([...prev, ...seatIds])));
+    }
+  };
+
+  const handleConfirmBulkDelete = () => {
+    if (effectiveSelectedSeatIds.length === 0) return;
+    const deleteIds = selectedTables.map((t) => t.id);
+    if (deleteIds.length === 0) {
+      setIsConfirmBulkDeleteOpen(false);
+      return;
+    }
+    const deleteSet = new Set(deleteIds);
+    if (activeSeatId && deleteSet.has(activeSeatId)) {
+      setActiveSeatId(null);
+    }
+    if (onDeleteMultipleRecords) {
+      onDeleteMultipleRecords(deleteIds);
+    } else if (onDeleteRecord) {
+      for (const id of deleteIds) {
+        onDeleteRecord(id);
+      }
+    }
+    setSelectedSeatIds([]);
+    setIsConfirmBulkDeleteOpen(false);
+    setIsSelectMode(false);
+  };
+
   return (
     <div className="space-y-8">
       {/* Header & Controls Bar */}
@@ -209,8 +295,31 @@ export const SeatMapView: React.FC<SeatMapViewProps> = ({
             </p>
           </div>
 
-          {/* Sort Mode Toggle & Add Table Button */}
+          {/* Sort Mode Toggle & Action Buttons */}
           <div className="flex flex-wrap items-center gap-2">
+            {canBulkDelete && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (isSelectMode) {
+                    setIsSelectMode(false);
+                    setSelectedSeatIds([]);
+                  } else {
+                    setIsSelectMode(true);
+                  }
+                }}
+                className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-2xs ${
+                  isSelectMode
+                    ? 'bg-rose-600 hover:bg-rose-700 text-white'
+                    : 'bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-300'
+                }`}
+              >
+                <CheckSquare className="w-4 h-4" />
+                {isSelectMode
+                  ? `กำลังเลือกโต๊ะลบ (${effectiveSelectedSeatIds.length})`
+                  : 'เลือกหลายโต๊ะเพื่อลบ'}
+              </button>
+            )}
             {onRequestMoveTable && (
               <button
                 type="button"
@@ -253,7 +362,7 @@ export const SeatMapView: React.FC<SeatMapViewProps> = ({
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="ค้นหาเลขโต๊ะ ชื่อผู้จอง หรือหมายเหตุ..."
+              placeholder="ค้นหาเลขโต๊ะ ชื่อผู้จอง หรือสแกนรหัส 16 หลัก..."
               className="w-full pl-10 pr-9 py-2 text-sm font-medium text-slate-900 bg-slate-50 border-2 border-slate-300 rounded-lg focus:bg-white focus:border-slate-900 focus:outline-none transition-colors"
             />
             {searchQuery && (
@@ -384,6 +493,82 @@ export const SeatMapView: React.FC<SeatMapViewProps> = ({
             </span>
           </div>
         </div>
+
+        {/* Multi-Select Bulk Delete Toolbar */}
+        {isSelectMode && canBulkDelete && (
+          <div className="p-4 rounded-xl bg-rose-50 border-2 border-rose-300 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2.5 text-xs">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-rose-600 text-white font-extrabold">
+                <CheckSquare className="w-3.5 h-3.5" />
+                โหมดเลือกลบหลายโต๊ะ
+              </span>
+              <span className="font-bold text-rose-950">
+                คลิกที่การ์ดโต๊ะเพื่อเลือก/ยกเลิก · เลือกแล้ว{' '}
+                <strong className="font-mono text-sm text-rose-700">
+                  {effectiveSelectedSeatIds.length}
+                </strong>{' '}
+                โต๊ะ
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {visibleFilteredSeats.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    toggleSelectGroup(visibleFilteredSeats.map((s) => s.id))
+                  }
+                  className="px-3 py-1.5 rounded-lg text-xs font-bold bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 cursor-pointer transition-colors"
+                >
+                  {visibleFilteredSeats.every((s) => selectedSeatIdSet.has(s.id))
+                    ? `ยกเลิกที่แสดง (${visibleFilteredSeats.length})`
+                    : `เลือกทั้งหมดที่แสดง (${visibleFilteredSeats.length})`}
+                </button>
+              )}
+              {unbookedVisibleIds.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSelectedSeatIds((prev) =>
+                      Array.from(new Set([...prev, ...unbookedVisibleIds]))
+                    )
+                  }
+                  className="px-3 py-1.5 rounded-lg text-xs font-bold bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 cursor-pointer transition-colors"
+                >
+                  เลือกเฉพาะโต๊ะว่าง ({unbookedVisibleIds.length})
+                </button>
+              )}
+              {effectiveSelectedSeatIds.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedSeatIds([])}
+                  className="px-3 py-1.5 rounded-lg text-xs font-bold bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 cursor-pointer transition-colors"
+                >
+                  ล้างที่เลือก
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={effectiveSelectedSeatIds.length === 0}
+                onClick={() => setIsConfirmBulkDeleteOpen(true)}
+                className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg text-xs font-extrabold text-white bg-rose-600 hover:bg-rose-700 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer shadow-2xs transition-colors"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                ลบโต๊ะที่เลือก ({effectiveSelectedSeatIds.length} โต๊ะ)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsSelectMode(false);
+                  setSelectedSeatIds([]);
+                }}
+                className="px-3 py-1.5 rounded-lg text-xs font-bold text-slate-600 hover:text-slate-900 hover:bg-rose-100 cursor-pointer transition-colors"
+              >
+                ออกจากโหมดเลือก
+              </button>
+            </div>
+          </div>
+        )}
       </section>
 
       {/* Seat Grids Separated by Category */}
@@ -432,6 +617,20 @@ export const SeatMapView: React.FC<SeatMapViewProps> = ({
                   <span className="text-xs text-slate-600 font-mono tabular-nums">
                     แสดง {filteredRecords.length} จาก {allCatRecords.length} โต๊ะ
                   </span>
+                  {isSelectMode && filteredRecords.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        toggleSelectGroup(filteredRecords.map((r) => r.id))
+                      }
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-white hover:bg-rose-50 text-rose-700 border border-rose-300 shadow-2xs cursor-pointer whitespace-nowrap shrink-0 transition-colors"
+                    >
+                      <CheckSquare className="w-3.5 h-3.5" />
+                      {filteredRecords.every((r) => selectedSeatIdSet.has(r.id))
+                        ? `ยกเลิกโซน ${cat.name}`
+                        : `เลือกทั้งโซนที่แสดง (${filteredRecords.length})`}
+                    </button>
+                  )}
                   {onAddRecord && (
                     <button
                       type="button"
@@ -474,44 +673,72 @@ export const SeatMapView: React.FC<SeatMapViewProps> = ({
                 ) : (
                   <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 xl:grid-cols-8 gap-3">
                     {filteredRecords.map((seat) => {
+                      const isCardSelected = isSelectMode && selectedSeatIdSet.has(seat.id);
                       return (
                         <div
                           key={seat.id}
                           role="button"
                           tabIndex={0}
-                          onClick={() => setActiveSeatId(seat.id)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.preventDefault();
+                          onClick={() => {
+                            if (isSelectMode) {
+                              toggleSeatSelection(seat.id);
+                            } else {
                               setActiveSeatId(seat.id);
                             }
                           }}
-                          className={`group text-left border-[2.5px] rounded-xl p-3 transition-all flex flex-col justify-between gap-2 cursor-pointer focus:outline-none focus:ring-2 focus:ring-slate-900 shadow-2xs ${
-                            seat.isCheckedIn
-                              ? 'bg-sky-50/75 hover:bg-sky-50 ring-2 ring-sky-400/50'
-                              : seat.isTicketCollected
-                                ? 'bg-violet-50/75 hover:bg-violet-50 ring-2 ring-violet-400/50'
-                                : 'bg-white hover:bg-slate-50'
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              if (isSelectMode) {
+                                toggleSeatSelection(seat.id);
+                              } else {
+                                setActiveSeatId(seat.id);
+                              }
+                            }
+                          }}
+                          className={`group relative text-left border-[2.5px] rounded-xl p-3 transition-all flex flex-col justify-between gap-2 cursor-pointer focus:outline-none focus:ring-2 focus:ring-slate-900 shadow-2xs ${
+                            isCardSelected
+                              ? 'bg-rose-50/90 hover:bg-rose-50 ring-3 ring-rose-500/70'
+                              : seat.isCheckedIn
+                                ? 'bg-sky-50/75 hover:bg-sky-50 ring-2 ring-sky-400/50'
+                                : seat.isTicketCollected
+                                  ? 'bg-violet-50/75 hover:bg-violet-50 ring-2 ring-violet-400/50'
+                                  : 'bg-white hover:bg-slate-50'
                           }`}
                           style={{
-                            borderColor: seat.isCheckedIn
-                              ? '#0284c7'
-                              : seat.isTicketCollected
-                                ? '#7c3aed'
-                                : seat.isBooked
-                                  ? cat.colorHex
-                                  : '#cbd5e1',
+                            borderColor: isCardSelected
+                              ? '#e11d48'
+                              : seat.isCheckedIn
+                                ? '#0284c7'
+                                : seat.isTicketCollected
+                                  ? '#7c3aed'
+                                  : isActiveBookedSeat(seat)
+                                    ? cat.colorHex
+                                    : '#cbd5e1',
                           }}
                         >
-                          {/* Top row: Category indicator + Table Number + Payment Badge */}
+                          {/* Top row: Category indicator + Table Number + Selection Check / Payment Badge */}
                           <div className="w-full flex items-start justify-between gap-1">
-                            <span
-                              className="text-base font-bold font-mono tabular-nums tracking-tight truncate"
-                              style={{ color: cat.colorHex }}
-                              title={seat.tableNumber}
-                            >
-                              {seat.tableNumber}
-                            </span>
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              {isSelectMode && (
+                                <span
+                                  className={`inline-flex items-center justify-center w-4 h-4 rounded border shrink-0 transition-colors ${
+                                    isCardSelected
+                                      ? 'bg-rose-600 border-rose-600 text-white'
+                                      : 'bg-white border-slate-400 text-transparent'
+                                  }`}
+                                >
+                                  <Check className="w-3 h-3 stroke-[3]" />
+                                </span>
+                              )}
+                              <span
+                                className="text-base font-bold font-mono tabular-nums tracking-tight truncate"
+                                style={{ color: cat.colorHex }}
+                                title={seat.tableNumber}
+                              >
+                                {seat.tableNumber}
+                              </span>
+                            </div>
 
                             {/* Payment Status Icon (Green = Paid, Red = Unpaid) */}
                             {seat.isPaid ? (
@@ -533,7 +760,7 @@ export const SeatMapView: React.FC<SeatMapViewProps> = ({
 
                           {/* Middle row: Customer Name or Empty State */}
                           <div className="w-full min-h-[2.1rem] flex flex-col justify-center gap-1">
-                            {seat.isBooked ? (
+                            {isActiveBookedSeat(seat) ? (
                               <p
                                 className="text-xs font-semibold text-slate-800 line-clamp-2 leading-snug"
                                 title={seat.fullName || 'จองแล้ว'}
@@ -557,8 +784,8 @@ export const SeatMapView: React.FC<SeatMapViewProps> = ({
                             )}
                           </div>
 
-                          {/* Quick 1-Click Ticket Collection & Check-In Buttons */}
-                          {onUpdateRecord && (
+                          {/* Quick 1-Click Ticket Collection & Check-In Buttons (hidden in Select Mode so clicks only toggle selection) */}
+                          {onUpdateRecord && !isSelectMode && (
                             <div className="grid grid-cols-2 gap-1 w-full">
                               <button
                                 type="button"
@@ -605,7 +832,7 @@ export const SeatMapView: React.FC<SeatMapViewProps> = ({
                           {/* Bottom row: Booking Status + Payment Method Pill & Category */}
                           <div className="w-full pt-1.5 border-t border-slate-100 flex items-center justify-between gap-1 text-[11px] text-slate-500">
                             <span className="inline-flex items-center gap-1 font-medium min-w-0">
-                              {seat.isBooked ? (
+                              {isActiveBookedSeat(seat) ? (
                                 parsePaymentMethod(seat.paymentMethod) === 'cash' ? (
                                   <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-600 text-white">
                                     <Banknote className="w-2.5 h-2.5" />
@@ -670,6 +897,7 @@ export const SeatMapView: React.FC<SeatMapViewProps> = ({
         record={activeSeat}
         categoryColor={activeSeat ? categoryColorMap[activeSeat.categoryId] || '#2563EB' : '#2563EB'}
         categoryColorMap={categoryColorMap}
+        concertName={concertName}
         concertDefaultPrice={concertDefaultPrice}
         onUpdateRecord={onUpdateRecord}
         onDeleteRecord={onDeleteRecord}
@@ -686,12 +914,23 @@ export const SeatMapView: React.FC<SeatMapViewProps> = ({
           categories={categories}
           existingRecords={records}
           initialCategoryId={addModalCategoryId}
+          concertName={concertName}
           concertDefaultPrice={concertDefaultPrice}
           onAddRecord={onAddRecord}
           onAddMultipleRecords={onAddMultipleRecords}
           onClose={() => setIsAddModalOpen(false)}
         />
       )}
+
+      {/* Confirm Bulk Delete Tables Modal */}
+      <ConfirmDeleteTablesModal
+        isOpen={isConfirmBulkDeleteOpen && selectedTables.length > 0}
+        tables={selectedTables}
+        categoryColorMap={categoryColorMap}
+        concertName={concertName}
+        onConfirm={handleConfirmBulkDelete}
+        onCancel={() => setIsConfirmBulkDeleteOpen(false)}
+      />
     </div>
   );
 };

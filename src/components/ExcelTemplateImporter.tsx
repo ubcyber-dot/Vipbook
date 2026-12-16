@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   FileSpreadsheet,
   Download,
@@ -134,13 +134,28 @@ export const ExcelTemplateImporter: React.FC<ExcelTemplateImporterProps> = ({
   const [showSeparateUpload, setShowSeparateUpload] = useState(false);
   const [parseError, setParseError] = useState<string | null>(null);
   const [copiedHeader, setCopiedHeader] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const handleCopyHeaders = async () => {
     const tsvHeaders = STANDARD_TEMPLATE_HEADERS.join('\t');
     try {
       await navigator.clipboard.writeText(tsvHeaders);
       setCopiedHeader(true);
-      setTimeout(() => setCopiedHeader(false), 2000);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedHeader(false);
+        copyTimerRef.current = null;
+      }, 2000);
     } catch {
       // ignore clipboard errors
     }

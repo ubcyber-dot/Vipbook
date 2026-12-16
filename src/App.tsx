@@ -182,64 +182,164 @@ function loadSavedExpenses(): ExpenseRecord[] {
 }
 
 function normalizeConcertRecords(concert: ConcertEvent): ConcertEvent {
-  const cId = concert.id || DEFAULT_CONCERT_ID;
+  const cId = String(concert.id || '').trim() || DEFAULT_CONCERT_ID;
+  const cleanCategories =
+    Array.isArray(concert.categories) && concert.categories.length > 0
+      ? concert.categories.filter(
+          (c): c is CategoryConfig => Boolean(c && typeof c === 'object' && c.id)
+        )
+      : [];
+  const finalCategories = cleanCategories.length > 0 ? cleanCategories : DEFAULT_CATEGORIES;
+
   return {
     ...concert,
     id: cId,
-    categories:
-      Array.isArray(concert.categories) && concert.categories.length > 0
-        ? concert.categories
-        : DEFAULT_CATEGORIES,
+    name: String(concert.name || '').trim() || DEFAULT_CONCERT_NAME,
+    categories: finalCategories,
     categoryResults: Array.isArray(concert.categoryResults)
-      ? concert.categoryResults.map((catRes) => ({
-          ...catRes,
-          records: Array.isArray(catRes.records)
-            ? catRes.records
-                .filter((r): r is SeatRecord => Boolean(r && typeof r === 'object'))
-                .map((r) =>
-                  buildUpdatedSeatRecord(
-                    {
-                      ...r,
-                      concertId: r.concertId || cId,
-                      paymentMethod: parsePaymentMethod(r.paymentMethod),
-                    },
-                    {}
+      ? concert.categoryResults
+          .filter((catRes): catRes is CategorySheetResult =>
+            Boolean(catRes && typeof catRes === 'object')
+          )
+          .map((catRes) => ({
+            ...catRes,
+            records: Array.isArray(catRes.records)
+              ? catRes.records
+                  .filter((r): r is SeatRecord => Boolean(r && typeof r === 'object'))
+                  .map((r) =>
+                    buildUpdatedSeatRecord(
+                      {
+                        ...r,
+                        concertId: r.concertId || cId,
+                        paymentMethod: parsePaymentMethod(r.paymentMethod),
+                      },
+                      {}
+                    )
                   )
-                )
-            : [],
-        }))
+              : [],
+          }))
       : [],
     expenses: Array.isArray(concert.expenses)
-      ? concert.expenses.map((e) => ({
-          ...e,
-          concertId: e.concertId || cId,
-        }))
+      ? concert.expenses
+          .filter((e): e is ExpenseRecord => Boolean(e && typeof e === 'object'))
+          .map((e) => {
+            const rawAmt = Number(e.amount);
+            return {
+              ...e,
+              concertId: e.concertId || cId,
+              title: String(e.title ?? ''),
+              categoryLabel: String(e.categoryLabel ?? ''),
+              payeeOrNote: String(e.payeeOrNote ?? ''),
+              expenseDate: String(e.expenseDate ?? ''),
+              receiptUrl: String(e.receiptUrl ?? ''),
+              amount: Number.isFinite(rawAmt) && rawAmt >= 0 ? rawAmt : 0,
+            };
+          })
       : [],
     incomes: Array.isArray(concert.incomes)
-      ? concert.incomes.map((inc) => ({
-          ...inc,
-          concertId: inc.concertId || cId,
-          paymentMethod: parsePaymentMethod(inc.paymentMethod),
-        }))
+      ? concert.incomes
+          .filter((inc): inc is IncomeRecord => Boolean(inc && typeof inc === 'object'))
+          .map((inc) => {
+            const rawAmt = Number(inc.amount);
+            return {
+              ...inc,
+              concertId: inc.concertId || cId,
+              title: String(inc.title ?? ''),
+              categoryLabel: String(inc.categoryLabel ?? ''),
+              payerOrNote: String(inc.payerOrNote ?? ''),
+              incomeDate: String(inc.incomeDate ?? ''),
+              receiptUrl: String(inc.receiptUrl ?? ''),
+              paymentMethod: parsePaymentMethod(inc.paymentMethod),
+              amount: Number.isFinite(rawAmt) && rawAmt >= 0 ? rawAmt : 0,
+            };
+          })
       : [],
     walkInSales: Array.isArray(concert.walkInSales)
       ? concert.walkInSales
           .filter((s): s is WalkInSaleRecord => Boolean(s && typeof s === 'object'))
-          .map((s) => ({
-            ...s,
-            concertId: s.concertId || cId,
-            paymentMethod: parsePaymentMethod(s.paymentMethod),
-            quantity: Math.max(1, Math.round(Number(s.quantity) || 1)),
-            unitPrice: Math.max(0, Number(s.unitPrice) || 0),
-            totalAmount: Math.max(0, Number(s.totalAmount) || 0),
-          }))
+          .map((s) => {
+            const rawQty = Number(s.quantity);
+            const rawUnit = Number(s.unitPrice);
+            const rawTotal = Number(s.totalAmount);
+            return {
+              ...s,
+              concertId: s.concertId || cId,
+              paymentMethod: parsePaymentMethod(s.paymentMethod),
+              saleDate: String(s.saleDate ?? ''),
+              saleTime: String(s.saleTime ?? ''),
+              customerNote: String(s.customerNote ?? ''),
+              slipUrl: String(s.slipUrl ?? ''),
+              quantity: Number.isFinite(rawQty) && rawQty >= 1 ? Math.floor(rawQty) : 1,
+              unitPrice: Number.isFinite(rawUnit) && rawUnit >= 0 ? rawUnit : 0,
+              totalAmount: Number.isFinite(rawTotal) && rawTotal >= 0 ? rawTotal : 0,
+            };
+          })
       : [],
     spreadsheetId: concert.spreadsheetId || 'template-import',
     spreadsheetTitle: concert.spreadsheetTitle || concert.name || DEFAULT_CONCERT_NAME,
     availableSheets: Array.isArray(concert.availableSheets)
-      ? concert.availableSheets
-      : (concert.categories || DEFAULT_CATEGORIES).map((c) => c.sheetName),
+      ? concert.availableSheets.map((s) => String(s ?? '').trim()).filter(Boolean)
+      : finalCategories.map((c) => c.sheetName),
   };
+}
+
+function mergeOffloadedDriveImages(
+  prevConcerts: ConcertEvent[],
+  offloadedConcerts: ConcertEvent[]
+): ConcertEvent[] {
+  const offloadedByConcertId = new Map(offloadedConcerts.map((c) => [c.id, c]));
+  return prevConcerts.map((c) => {
+    const off = offloadedByConcertId.get(c.id);
+    if (!off) return c;
+    const offSeatMap = new Map<string, SeatRecord>();
+    for (const cr of off.categoryResults || []) {
+      for (const r of cr.records || []) offSeatMap.set(r.id, r);
+    }
+    const offWalkInMap = new Map((off.walkInSales || []).map((w) => [w.id, w]));
+    const offIncomeMap = new Map((off.incomes || []).map((i) => [i.id, i]));
+    const offExpenseMap = new Map((off.expenses || []).map((e) => [e.id, e]));
+
+    return {
+      ...c,
+      categoryResults: (c.categoryResults || []).map((cr) => ({
+        ...cr,
+        records: (cr.records || []).map((r) => {
+          const o = offSeatMap.get(r.id);
+          if (!o) return r;
+          return {
+            ...r,
+            slipUrl: r.slipUrl?.startsWith('data:image/') && o.slipUrl ? o.slipUrl : r.slipUrl,
+            slipFileId:
+              r.slipUrl?.startsWith('data:image/') && o.slipFileId ? o.slipFileId : r.slipFileId,
+            slipUrl2:
+              r.slipUrl2?.startsWith('data:image/') && o.slipUrl2 ? o.slipUrl2 : r.slipUrl2,
+            slipFileId2:
+              r.slipUrl2?.startsWith('data:image/') && o.slipFileId2
+                ? o.slipFileId2
+                : r.slipFileId2,
+          };
+        }),
+      })),
+      walkInSales: (c.walkInSales || []).map((w) => {
+        const o = offWalkInMap.get(w.id);
+        return o && w.slipUrl?.startsWith('data:image/') && o.slipUrl
+          ? { ...w, slipUrl: o.slipUrl, slipFileId: o.slipFileId }
+          : w;
+      }),
+      incomes: (c.incomes || []).map((i) => {
+        const o = offIncomeMap.get(i.id);
+        return o && i.receiptUrl?.startsWith('data:image/') && o.receiptUrl
+          ? { ...i, receiptUrl: o.receiptUrl, receiptFileId: o.receiptFileId }
+          : i;
+      }),
+      expenses: (c.expenses || []).map((e) => {
+        const o = offExpenseMap.get(e.id);
+        return o && e.receiptUrl?.startsWith('data:image/') && o.receiptUrl
+          ? { ...e, receiptUrl: o.receiptUrl, receiptFileId: o.receiptFileId }
+          : e;
+      }),
+    };
+  });
 }
 
 /**
@@ -273,10 +373,15 @@ function loadInitialConcertsState(): {
   const legacyCategories = loadSavedCategories();
   const legacySession = loadSavedTemplateSession();
   const legacyExpenses = loadSavedExpenses();
-  const legacySheetId =
-    legacySession
-      ? 'template-import'
-      : localStorage.getItem(STORAGE_KEY_SPREADSHEET_ID) || 'template-import';
+  let storedLegacySheetId = '';
+  try {
+    storedLegacySheetId = localStorage.getItem(STORAGE_KEY_SPREADSHEET_ID) || '';
+  } catch {
+    storedLegacySheetId = '';
+  }
+  const legacySheetId = legacySession
+    ? 'template-import'
+    : storedLegacySheetId || 'template-import';
 
   const baseSession = legacySession || createInitialTemplateResponse(legacyCategories);
   const nowIso = new Date().toISOString();
@@ -503,11 +608,16 @@ export default function App() {
         availableSheets: res.availableSheets || [],
         categoryResults: (res.categoryResults || []).map((catRes) => ({
           ...catRes,
-          records: (catRes.records || []).map((rec) => ({
-            ...rec,
-            concertId: concert.id,
-            paymentMethod: parsePaymentMethod(rec.paymentMethod),
-          })),
+          records: (catRes.records || []).map((rec) =>
+            buildUpdatedSeatRecord(
+              {
+                ...rec,
+                concertId: concert.id,
+                paymentMethod: parsePaymentMethod(rec.paymentMethod),
+              },
+              {}
+            )
+          ),
         })),
         lastSyncedAt: res.fetchedAt || new Date().toISOString(),
       }));
@@ -567,20 +677,22 @@ export default function App() {
 
   const handleDeleteConcert = useCallback(
     (concertId: string) => {
-      setConcerts((prev) => {
-        if (prev.length <= 1) return prev;
-        const target = prev.find((c) => c.id === concertId);
-        const remaining = prev.filter((c) => c.id !== concertId);
-        if (activeConcertId === concertId && remaining.length > 0) {
-          setActiveConcertId(remaining[0].id);
-        }
-        if (target) {
-          setTransferNotice(`ลบงานคอนเสิร์ต "${target.name}" เรียบร้อยแล้ว`);
-        }
-        return remaining;
-      });
+      if (concerts.length <= 1) return;
+      const target = concerts.find((c) => c.id === concertId);
+      const remaining = concerts.filter((c) => c.id !== concertId);
+      if (remaining.length === 0) return;
+
+      setConcerts(remaining);
+      if (activeConcertId === concertId) {
+        setActiveConcertId(remaining[0].id);
+        setSeatMapCategoryFilter('all');
+        setMoveModalSourceSeatId(null);
+      }
+      if (target) {
+        setTransferNotice(`ลบงานคอนเสิร์ต "${target.name}" เรียบร้อยแล้ว`);
+      }
     },
-    [activeConcertId]
+    [concerts, activeConcertId]
   );
 
   /**
@@ -656,6 +768,7 @@ export default function App() {
             content: excelBytes,
             description: `VIP & Standard Seat Booking, Walk-in & Finance Excel Export — ${activeConcert.name}`,
             existingFileId: forceNewCopy ? undefined : existingFileId,
+            trackAsActive: !forceNewCopy,
           });
         } else {
           // Offload any lingering Base64 images directly to Google Drive's Concert_App_Images folder
@@ -664,7 +777,7 @@ export default function App() {
           const cleanConcerts =
             offloadRes.uploadedCount > 0 ? offloadRes.updatedConcerts : concerts;
           if (offloadRes.uploadedCount > 0) {
-            setConcerts(cleanConcerts);
+            setConcerts((prev) => mergeOffloadedDriveImages(prev, cleanConcerts));
           }
 
           const activeClean =
@@ -694,6 +807,7 @@ export default function App() {
             description:
               'VIP & Standard Multi-Concert Seat Booking & Walk-in Encrypted JSON Backup (AES-256)',
             existingFileId: forceNewCopy ? undefined : existingFileId,
+            trackAsActive: !forceNewCopy,
           });
         }
 
@@ -1220,6 +1334,23 @@ export default function App() {
     [updateActiveConcert]
   );
 
+  const handleDeleteMultipleRecords = useCallback(
+    (recordIds: string[]) => {
+      if (!recordIds || recordIds.length === 0) return;
+      const idSet = new Set(recordIds);
+      updateActiveConcert((concert) => ({
+        ...concert,
+        lastSyncedAt: new Date().toISOString(),
+        categoryResults: concert.categoryResults.map((catRes) => ({
+          ...catRes,
+          records: catRes.records.filter((r) => !idSet.has(r.id)),
+        })),
+      }));
+      setTransferNotice(`ลบโต๊ะที่เลือกจำนวน ${idSet.size} โต๊ะเรียบร้อยแล้ว`);
+    },
+    [updateActiveConcert]
+  );
+
   const handleOpenMoveTableModal = useCallback((seat?: SeatRecord) => {
     setMoveModalSourceSeatId(seat?.id || null);
     setIsMoveModalOpen(true);
@@ -1246,7 +1377,9 @@ export default function App() {
         paymentMethod: parsePaymentMethod(seat.paymentMethod),
         transferDate: seat.transferDate || '',
         slipUrl: seat.slipUrl || '',
+        slipFileId: seat.slipFileId,
         slipUrl2: seat.slipUrl2 || '',
+        slipFileId2: seat.slipFileId2,
         rawPaidStatus: seat.rawPaidStatus || (seat.isPaid ? 'TRUE' : 'FALSE'),
         isPaid: Boolean(seat.isPaid),
         isBooked: isActiveBookedSeat(seat),
@@ -1265,7 +1398,9 @@ export default function App() {
         paymentMethod: 'transfer',
         transferDate: '',
         slipUrl: '',
+        slipFileId: undefined,
         slipUrl2: '',
+        slipFileId2: undefined,
         rawPaidStatus: 'FALSE',
         isPaid: false,
         isBooked: false,
@@ -2274,6 +2409,8 @@ export default function App() {
                 key={`lookup-${activeConcert.id}`}
                 records={allRecords}
                 categories={categories}
+                walkInSales={walkInSales}
+                onUpdateWalkInSale={handleUpdateWalkInSale}
                 isLoading={isLoadingData}
                 onRefresh={() => {
                   if (spreadsheetId === 'template-import') {
@@ -2288,6 +2425,7 @@ export default function App() {
                 onAddRecord={handleAddRecord}
                 onAddMultipleRecords={handleAddMultipleRecords}
                 onRequestMoveTable={handleOpenMoveTableModal}
+                concertName={activeConcert.name}
                 concertDefaultPrice={activeConcert.defaultPrice}
               />
             )}
@@ -2336,9 +2474,11 @@ export default function App() {
                 initialCategoryFilter={seatMapCategoryFilter}
                 onUpdateRecord={handleUpdateRecord}
                 onDeleteRecord={handleDeleteRecord}
+                onDeleteMultipleRecords={handleDeleteMultipleRecords}
                 onAddRecord={handleAddRecord}
                 onAddMultipleRecords={handleAddMultipleRecords}
                 onRequestMoveTable={handleOpenMoveTableModal}
+                concertName={activeConcert.name}
                 concertDefaultPrice={activeConcert.defaultPrice}
               />
             )}
@@ -2350,6 +2490,7 @@ export default function App() {
                 concertName={activeConcert.name}
                 concertEventDate={activeConcert.eventDate}
                 concertDefaultPrice={activeConcert.defaultPrice}
+                driveConnection={driveConnection}
                 onAddWalkInSale={handleAddWalkInSale}
                 onUpdateWalkInSale={handleUpdateWalkInSale}
                 onDeleteWalkInSale={handleDeleteWalkInSale}
@@ -2376,6 +2517,7 @@ export default function App() {
                 onAddRecord={handleAddRecord}
                 onAddMultipleRecords={handleAddMultipleRecords}
                 onDeleteRecord={handleDeleteRecord}
+                onDeleteMultipleRecords={handleDeleteMultipleRecords}
                 onRequestMoveTable={handleOpenMoveTableModal}
                 onExportExcel={handleExportExcel}
                 driveConnection={driveConnection}
@@ -2480,7 +2622,9 @@ export default function App() {
           setDriveError(null);
         }}
         onRestoreCloudState={handleRestoreFromGoogleDrive}
-        onConcertsImagesOffloaded={(updatedConcerts) => setConcerts(updatedConcerts)}
+        onConcertsImagesOffloaded={(updatedConcerts) =>
+          setConcerts((prev) => mergeOffloadedDriveImages(prev, updatedConcerts))
+        }
       />
 
       {/* Global Table Move / Swap Modal */}

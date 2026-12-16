@@ -81,8 +81,13 @@ interface DailySummaryBucket {
   byCategory: Record<string, number>;
 }
 
+function safeMoney(val: unknown): number {
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 0 ? n : 0;
+}
+
 function formatPct(part: number, total: number): string {
-  if (!total || total <= 0) return '0%';
+  if (!Number.isFinite(part) || !Number.isFinite(total) || total <= 0) return '0%';
   const raw = (part / total) * 100;
   const rounded = Math.round(raw * 10) / 10;
   return Number.isInteger(rounded) ? `${rounded}%` : `${rounded.toFixed(1)}%`;
@@ -215,7 +220,7 @@ export const DailyBookingStatusSection: React.FC<DailyBookingStatusSectionProps>
       bucket.seats.push(seat);
       bucket.totalBooked += 1;
 
-      const amt = seat.transferAmount || 0;
+      const amt = safeMoney(seat.transferAmount);
       const method = parsePaymentMethod(seat.paymentMethod);
       const statusKind = classifyBookingStatus(seat);
 
@@ -253,10 +258,11 @@ export const DailyBookingStatusSection: React.FC<DailyBookingStatusSectionProps>
     }
 
     for (const sale of filteredWalkInSales) {
-      const parsedDay = parseBookingDay(sale.saleDate);
+      const parsedDay = parseBookingDay(sale.saleDate || sale.createdAt);
       const bucket = getOrCreateBucket(parsedDay);
-      const qty = Math.max(1, Number(sale.quantity) || 1);
-      const amt = Math.max(0, Number(sale.totalAmount) || 0);
+      const rawQty = Number(sale.quantity);
+      const qty = Number.isFinite(rawQty) && rawQty > 0 ? Math.floor(rawQty) : 1;
+      const amt = safeMoney(sale.totalAmount);
       const method = parsePaymentMethod(sale.paymentMethod);
 
       bucket.walkIns.push(sale);
@@ -1028,9 +1034,17 @@ export const DailyBookingStatusSection: React.FC<DailyBookingStatusSectionProps>
                 <div className="overflow-x-auto pb-1">
                   <div className="min-w-[460px] flex items-end gap-2 sm:gap-3 h-44 pt-6 px-2 border-b-2 border-slate-300">
                     {chartBuckets.map((bucket) => {
+                      const isWalkInOnly =
+                        bucket.totalBooked === 0 && bucket.walkInTicketCount > 0;
+                      const heightRatio =
+                        bucket.totalBooked > 0
+                          ? bucket.totalBooked / maxDailyCount
+                          : isWalkInOnly
+                            ? Math.min(1, 0.25)
+                            : 0;
                       const totalHeightPct = Math.max(
                         10,
-                        Math.round((bucket.totalBooked / maxDailyCount) * 100)
+                        Math.round(heightRatio * 100)
                       );
                       const isExpanded =
                         Boolean(expandedDayKeys[bucket.day.key]) ||
@@ -1041,11 +1055,15 @@ export const DailyBookingStatusSection: React.FC<DailyBookingStatusSectionProps>
                           key={bucket.day.key}
                           type="button"
                           onClick={() => handleBarClick(bucket)}
-                          title={`${bucket.day.displayLabel}: ${bucket.totalBooked} โต๊ะ (ชำระแล้ว ${bucket.paidCount}, มัดจำ ${bucket.depositCount}, จอง/รอชำระ ${bucket.unpaidBookedCount}) · ${formatBaht(bucket.totalAmount)}`}
+                          title={
+                            isWalkInOnly
+                              ? `${bucket.day.displayLabel}: บัตร Walk-in ${bucket.walkInTicketCount} ใบ · ${formatBaht(bucket.walkInTotalAmount)}`
+                              : `${bucket.day.displayLabel}: ${bucket.totalBooked} โต๊ะ (ชำระแล้ว ${bucket.paidCount}, มัดจำ ${bucket.depositCount}, จอง/รอชำระ ${bucket.unpaidBookedCount})${bucket.walkInTicketCount > 0 ? ` + Walk-in ${bucket.walkInTicketCount} ใบ` : ''} · ${formatBaht(bucket.combinedTotalAmount)}`
+                          }
                           className="flex-1 min-w-[44px] h-full flex flex-col items-center justify-end gap-1.5 group cursor-pointer focus:outline-none"
                         >
                           <span className="text-[11px] font-mono font-extrabold text-slate-700 group-hover:text-indigo-700 tabular-nums">
-                            {bucket.totalBooked}
+                            {isWalkInOnly ? `W${bucket.walkInTicketCount}` : bucket.totalBooked}
                           </span>
                           <div
                             className={`w-full max-w-[44px] rounded-t-lg overflow-hidden flex flex-col-reverse border-2 transition-all ${
@@ -1055,7 +1073,12 @@ export const DailyBookingStatusSection: React.FC<DailyBookingStatusSectionProps>
                             }`}
                             style={{ height: `${totalHeightPct}%` }}
                           >
-                            {chartMode === 'zone' ? (
+                            {bucket.totalBooked <= 0 ? (
+                              <div
+                                style={{ height: '100%' }}
+                                className="w-full bg-teal-500"
+                              />
+                            ) : chartMode === 'zone' ? (
                               categories.map((cat) => {
                                 const count = bucket.byCategory[cat.id] || 0;
                                 if (count <= 0) return null;

@@ -10,22 +10,41 @@ import {
   Maximize2,
   Plus,
   ArrowRightLeft,
+  QrCode,
+  UserCheck,
+  Ticket,
+  Banknote,
+  Landmark,
 } from 'lucide-react';
-import { CategoryConfig, SeatRecord } from '../types/booking';
-import { BookingCard } from './BookingCard';
+import { CategoryConfig, SeatRecord, WalkInSaleRecord } from '../types/booking';
+import { BookingCard, formatBaht, formatNowCheckInTimestamp } from './BookingCard';
 import { formatPercent } from './DashboardView';
 import { SeatDetailModal } from './SeatDetailModal';
 import { AddTableModal } from './AddTableModal';
+import { TicketBarcodeQrCard } from './TicketBarcodeQrCard';
 import {
   canonicalizeTableKey,
+  getTodayThaiDateString,
+  hasValidTransferDate,
   isActiveBookedSeat,
   matchesSeatSearchQuery,
   stripTablePrefix,
 } from '../utils/dateAndTable';
+import { buildUpdatedSeatRecord, parsePaymentMethod } from '../utils/excelTemplate';
+import {
+  formatTableDigits8,
+  getSeatBarcodeCode,
+  getWalkInBarcodeCode,
+  normalize16DigitCodeInput,
+  parse16DigitTicketCode,
+  resolveZoneCode2Digits,
+} from '../utils/ticketCode';
 
 interface LookupViewProps {
   records: SeatRecord[];
   categories: CategoryConfig[];
+  walkInSales?: WalkInSaleRecord[];
+  onUpdateWalkInSale?: (updated: WalkInSaleRecord) => void;
   isLoading: boolean;
   onRefresh: () => void;
   lastSyncedAt: string | null;
@@ -34,6 +53,7 @@ interface LookupViewProps {
   onAddRecord?: (categoryId: string, record: SeatRecord) => void;
   onAddMultipleRecords?: (categoryId: string, records: SeatRecord[]) => void;
   onRequestMoveTable?: (record?: SeatRecord) => void;
+  concertName?: string;
   concertDefaultPrice?: number;
 }
 
@@ -52,6 +72,8 @@ function compactQuery(input: string): string {
 export const LookupView: React.FC<LookupViewProps> = ({
   records,
   categories,
+  walkInSales = [],
+  onUpdateWalkInSale,
   isLoading,
   onRefresh,
   lastSyncedAt,
@@ -60,12 +82,20 @@ export const LookupView: React.FC<LookupViewProps> = ({
   onAddRecord,
   onAddMultipleRecords,
   onRequestMoveTable,
+  concertName,
   concertDefaultPrice,
 }) => {
   const [inputValue, setInputValue] = useState('');
   const [submittedQuery, setSubmittedQuery] = useState('');
   const [popupRecordIds, setPopupRecordIds] = useState<string[]>([]);
   const [popupNotFoundQuery, setPopupNotFoundQuery] = useState<string | null>(null);
+  const [autoCheckInOnScan, setAutoCheckInOnScan] = useState<boolean>(false);
+  const [scanCheckInBanner, setScanCheckInBanner] = useState<{
+    message: string;
+    alreadyCheckedIn: boolean;
+  } | null>(null);
+  const lastAutoCheckedScanRef = useRef<string>('');
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   // Add Table Modal State
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
@@ -97,54 +127,165 @@ export const LookupView: React.FC<LookupViewProps> = ({
     const qNorm = normalizeQuery(activeQuery);
     const qCompact = compactQuery(activeQuery);
     const qCanon = canonicalizeTableKey(activeQuery);
+    const qBarcode16 = normalize16DigitCodeInput(activeQuery);
+    const decoded16 = qBarcode16 ? parse16DigitTicketCode(qBarcode16) : null;
 
     if (!qNorm && !activeQuery.trim()) {
-      return { exactMatches: [] as SeatRecord[], partialMatches: [] as SeatRecord[] };
+      return {
+        exactMatches: [] as SeatRecord[],
+        partialMatches: [] as SeatRecord[],
+        walkInMatches: [] as WalkInSaleRecord[],
+        qBarcode16: '',
+      };
     }
 
-    // 1. Primary exact match on normalized / compact / canonical table ID ("A1", "a1", "A01", "โต๊ะ A1", "VIP 1")
-    const exactMatches = records.filter(
-      (r) =>
+    // 1. Primary exact match on 16-digit Barcode/QR OR normalized/compact/canonical table ID
+    let exactMatches = records.filter((r) => {
+      if (qBarcode16) {
+        const seatCode = getSeatBarcodeCode(r, categories);
+        if (seatCode === qBarcode16) return true;
+      }
+      return (
         (qNorm.length >= 1 && r.normalizedTableNumber === qNorm) ||
         (qCompact.length >= 2 && r.compactTableNumber === qCompact) ||
         (qCanon.length >= 1 && canonicalizeTableKey(r.tableNumber) === qCanon)
-    );
+      );
+    });
 
-    // 2. Secondary matches (partial table ID, customer name with spaces, phone with/without dashes, notes)
+    // If a 16-digit code was scanned and date differed from current edit date, fall back to matching Zone + Table #
+    if (exactMatches.length === 0 && decoded16 && !decoded16.isWalkIn) {
+      exactMatches = records.filter((r) => {
+        const catIdx = categories.findIndex((c) => c.id === r.categoryId);
+        const zone2 = resolveZoneCode2Digits({
+          categoryId: r.categoryId,
+          categoryName: r.categoryName,
+          categoryIndex: catIdx >= 0 ? catIdx : undefined,
+        });
+        const tableDigits = formatTableDigits8(r.tableNumber, r.rowNumber);
+        return zone2 === decoded16.zoneCode && tableDigits === decoded16.tableDigits8;
+      });
+    }
+
+    // Check matching Walk-in tickets by 16-digit code
+    const walkInMatches = qBarcode16
+      ? walkInSales.filter((w, idx) => getWalkInBarcodeCode(w, idx + 1) === qBarcode16)
+      : [];
+
+    // 2. Secondary matches (partial table ID, customer name with spaces, phone with/without dashes, notes, partial barcode)
     const exactIds = new Set(exactMatches.map((r) => r.id));
     const partialMatches = records.filter(
       (r) => !exactIds.has(r.id) && matchesSeatSearchQuery(r, activeQuery)
     );
 
-    return { exactMatches, partialMatches };
-  }, [records, activeQuery]);
+    return { exactMatches, partialMatches, walkInMatches, qBarcode16 };
+  }, [records, categories, walkInSales, activeQuery]);
+
+  const performScanAutoCheckIn = (
+    matchedSeats: SeatRecord[],
+    matchedWalkIns: WalkInSaleRecord[],
+    scanCode16: string
+  ) => {
+    if (!autoCheckInOnScan || !scanCode16) return;
+    if (lastAutoCheckedScanRef.current === scanCode16) return;
+    lastAutoCheckedScanRef.current = scanCode16;
+
+    if (matchedSeats.length > 0 && onUpdateRecord) {
+      const target = matchedSeats[0];
+      if (target.isCheckedIn) {
+        setScanCheckInBanner({
+          message: `โต๊ะ ${target.tableNumber} (${target.fullName || 'จองแล้ว'}) เช็คอินไปแล้วเมื่อ ${target.checkedInAt || 'ก่อนหน้านี้'}`,
+          alreadyCheckedIn: true,
+        });
+      } else {
+        const nowStamp = formatNowCheckInTimestamp();
+        const updated = buildUpdatedSeatRecord(target, {
+          isCheckedIn: true,
+          checkedInAt: nowStamp,
+          ...(!hasValidTransferDate(target.transferDate)
+            ? { transferDate: getTodayThaiDateString() }
+            : {}),
+        });
+        onUpdateRecord(updated);
+        setScanCheckInBanner({
+          message: `เช็คอินสำเร็จ! โต๊ะ ${target.tableNumber} (โซน ${target.categoryName}) — ${target.fullName || 'ผู้จอง'} (${nowStamp})`,
+          alreadyCheckedIn: false,
+        });
+      }
+      return;
+    }
+
+    if (matchedWalkIns.length > 0 && onUpdateWalkInSale) {
+      const sale = matchedWalkIns[0];
+      if (sale.isCheckedIn) {
+        setScanCheckInBanner({
+          message: `บัตร Walk-in (${sale.quantity} ใบ · ${sale.customerNote || scanCode16}) เช็คอินไปแล้วเมื่อ ${sale.checkedInAt || 'ก่อนหน้านี้'}`,
+          alreadyCheckedIn: true,
+        });
+      } else {
+        const nowStamp = formatNowCheckInTimestamp();
+        onUpdateWalkInSale({
+          ...sale,
+          barcodeCode: getWalkInBarcodeCode(sale, 1),
+          isCheckedIn: true,
+          checkedInAt: nowStamp,
+        });
+        setScanCheckInBanner({
+          message: `เช็คอินบัตร Walk-in สำเร็จ! (${sale.quantity} ใบ · ${sale.customerNote || scanCode16}) เวลา ${nowStamp}`,
+          alreadyCheckedIn: false,
+        });
+      }
+    }
+  };
 
   const lastAutoOpenedQueryRef = useRef<string>('');
 
-  // Automatically open popup once when user finishes typing a new exact table number
+  // Automatically open popup once when user finishes typing/scanning an exact table number or 16-digit code
   useEffect(() => {
     const trimmed = activeQuery.trim();
     if (!trimmed) {
       lastAutoOpenedQueryRef.current = '';
+      lastAutoCheckedScanRef.current = '';
       setPopupRecordIds([]);
       setPopupNotFoundQuery(null);
       return;
     }
 
-    const normalizedKey = normalizeQuery(trimmed);
+    const normalizedKey = searchResult.qBarcode16 || normalizeQuery(trimmed);
     if (
       searchResult.exactMatches.length > 0 &&
       lastAutoOpenedQueryRef.current !== normalizedKey
     ) {
       const matchedIds = searchResult.exactMatches.map((r) => r.id);
+      const delay = searchResult.qBarcode16 ? 80 : 350;
       const timer = window.setTimeout(() => {
         lastAutoOpenedQueryRef.current = normalizedKey;
+        if (searchResult.qBarcode16) {
+          performScanAutoCheckIn(
+            searchResult.exactMatches,
+            searchResult.walkInMatches,
+            searchResult.qBarcode16
+          );
+        }
         setPopupRecordIds(matchedIds);
         setPopupNotFoundQuery(null);
-      }, 350);
+      }, delay);
       return () => window.clearTimeout(timer);
     }
-  }, [activeQuery, searchResult.exactMatches]);
+
+    if (
+      searchResult.exactMatches.length === 0 &&
+      searchResult.walkInMatches.length > 0 &&
+      searchResult.qBarcode16
+    ) {
+      performScanAutoCheckIn([], searchResult.walkInMatches, searchResult.qBarcode16);
+    }
+  }, [
+    activeQuery,
+    searchResult.exactMatches,
+    searchResult.walkInMatches,
+    searchResult.qBarcode16,
+    autoCheckInOnScan,
+  ]);
 
   const handleOpenAddModal = (categoryId?: string, prefillTableNo = '') => {
     let resolvedCatId = categoryId;
@@ -170,8 +311,19 @@ export const LookupView: React.FC<LookupViewProps> = ({
     setSubmittedQuery(trimmed);
     if (!trimmed) return;
 
+    if (searchResult.qBarcode16) {
+      performScanAutoCheckIn(
+        searchResult.exactMatches,
+        searchResult.walkInMatches,
+        searchResult.qBarcode16
+      );
+    }
+
     if (searchResult.exactMatches.length > 0) {
       setPopupRecordIds(searchResult.exactMatches.map((r) => r.id));
+      setPopupNotFoundQuery(null);
+    } else if (searchResult.walkInMatches.length > 0) {
+      setPopupRecordIds([]);
       setPopupNotFoundQuery(null);
     } else if (searchResult.partialMatches.length === 1) {
       setPopupRecordIds([searchResult.partialMatches[0].id]);
@@ -187,6 +339,9 @@ export const LookupView: React.FC<LookupViewProps> = ({
     setSubmittedQuery('');
     setPopupRecordIds([]);
     setPopupNotFoundQuery(null);
+    setScanCheckInBanner(null);
+    lastAutoCheckedScanRef.current = '';
+    searchInputRef.current?.focus();
   };
 
   const handleQuickSelectTable = (tableNumber: string) => {
@@ -287,11 +442,12 @@ export const LookupView: React.FC<LookupViewProps> = ({
             </div>
           </div>
 
-          {/* Single Prominent Search Input */}
-          <form onSubmit={handleFormSubmit} className="relative">
+          {/* Single Prominent Search & Barcode/QR Scanner Input */}
+          <form onSubmit={handleFormSubmit} className="space-y-3">
             <div className="relative flex items-center">
               <Search className="w-6 h-6 text-slate-400 absolute left-5 pointer-events-none" />
               <input
+                ref={searchInputRef}
                 type="text"
                 value={inputValue}
                 onChange={(e) => {
@@ -299,9 +455,9 @@ export const LookupView: React.FC<LookupViewProps> = ({
                   setSubmittedQuery(e.target.value);
                   setPopupNotFoundQuery(null);
                 }}
-                placeholder="พิมพ์เลขโต๊ะ (เช่น A1, โต๊ะ A01, VIP-01), ชื่อผู้จอง หรือเบอร์โทร แล้วกด Enter..."
+                placeholder="พิมพ์เลขโต๊ะ (เช่น VIP-01, A01), ชื่อผู้จอง หรือสแกนรหัส 16 หลัก (เช่น 1612260100000001)..."
                 autoFocus
-                className="w-full pl-14 pr-36 py-4 sm:py-5 text-lg sm:text-xl font-mono tabular-nums font-semibold text-slate-900 bg-slate-50 border-[3px] border-slate-400 rounded-xl focus:bg-white focus:border-slate-900 focus:outline-none transition-colors placeholder:font-sans placeholder:font-normal placeholder:text-slate-400"
+                className="w-full pl-14 pr-36 py-4 sm:py-5 text-lg sm:text-xl font-mono tabular-nums font-semibold text-slate-900 bg-slate-50 border-[3px] border-slate-400 rounded-xl focus:bg-white focus:border-slate-900 focus:outline-none transition-colors placeholder:font-sans placeholder:font-normal placeholder:text-slate-400 placeholder:text-sm sm:placeholder:text-base"
               />
               {inputValue && (
                 <button
@@ -320,6 +476,60 @@ export const LookupView: React.FC<LookupViewProps> = ({
                 ค้นหา
               </button>
             </div>
+
+            {/* Scanner Mode Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200">
+              <div className="flex items-center gap-2 text-xs text-slate-600">
+                <QrCode className="w-4 h-4 text-slate-700 shrink-0" />
+                <span>
+                  รองรับเครื่องสแกน Barcode / QR Code 16 หลัก (<span className="font-mono font-bold text-slate-800">ววดดปป + โซน + เลขโต๊ะ</span>)
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setAutoCheckInOnScan((prev) => !prev);
+                  setScanCheckInBanner(null);
+                  searchInputRef.current?.focus();
+                }}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold border transition-colors cursor-pointer ${
+                  autoCheckInOnScan
+                    ? 'bg-sky-600 text-white border-sky-700 shadow-2xs'
+                    : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                }`}
+              >
+                <UserCheck className="w-3.5 h-3.5" />
+                {autoCheckInOnScan
+                  ? 'โหมดสแกนเช็คอินอัตโนมัติ: เปิดอยู่'
+                  : 'เปิดโหมดสแกนเช็คอินด่วน'}
+              </button>
+            </div>
+
+            {scanCheckInBanner && (
+              <div
+                className={`p-3 rounded-xl border-2 flex items-center justify-between gap-2 text-xs font-bold ${
+                  scanCheckInBanner.alreadyCheckedIn
+                    ? 'bg-amber-50 border-amber-300 text-amber-900'
+                    : 'bg-emerald-50 border-emerald-400 text-emerald-900'
+                }`}
+              >
+                <span className="flex items-center gap-2">
+                  <CheckCircle2
+                    className={`w-4 h-4 shrink-0 ${
+                      scanCheckInBanner.alreadyCheckedIn ? 'text-amber-600' : 'text-emerald-600'
+                    }`}
+                  />
+                  {scanCheckInBanner.message}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleClear}
+                  className="px-2.5 py-1 rounded-lg bg-white border border-slate-300 text-slate-700 hover:bg-slate-100 cursor-pointer shrink-0"
+                >
+                  สแกนรายการถัดไป
+                </button>
+              </div>
+            )}
           </form>
 
           {/* Quick Sample Table Selector from Real Sheet Data */}
@@ -381,7 +591,94 @@ export const LookupView: React.FC<LookupViewProps> = ({
             </div>
           )}
 
-          {/* Exact Match Results */}
+          {/* Exact Match Results (Tables OR Walk-in 16-digit Tickets) */}
+          {searchResult.walkInMatches.length > 0 && (
+            <div className="space-y-3">
+              <h2 className="text-base font-bold text-teal-900 flex items-center gap-2">
+                <Ticket className="w-4 h-4 text-teal-600" />
+                พบข้อมูลบัตร Walk-in จากรหัสสแกน ({searchResult.walkInMatches.length} รายการ)
+              </h2>
+              {searchResult.walkInMatches.map((sale) => {
+                const isCash = parsePaymentMethod(sale.paymentMethod) === 'cash';
+                const saleCode = getWalkInBarcodeCode(sale, 1);
+                return (
+                  <div
+                    key={sale.id}
+                    className="bg-white border-[2.5px] border-teal-500 rounded-2xl p-5 space-y-4 shadow-sm"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100">
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="px-2.5 py-1 rounded-lg text-xs font-extrabold bg-teal-600 text-white">
+                            บัตร Walk-in · {sale.quantity} ใบ
+                          </span>
+                          <span
+                            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold text-white ${
+                              isCash ? 'bg-emerald-600' : 'bg-blue-600'
+                            }`}
+                          >
+                            {isCash ? (
+                              <Banknote className="w-3.5 h-3.5" />
+                            ) : (
+                              <Landmark className="w-3.5 h-3.5" />
+                            )}
+                            {isCash ? 'เงินสด' : 'เงินโอน'}
+                          </span>
+                          <span className="text-xs font-mono text-slate-600">
+                            {sale.saleDate}
+                            {sale.saleTime ? ` · ${sale.saleTime} น.` : ''}
+                          </span>
+                        </div>
+                        <p className="text-sm font-bold text-slate-900">
+                          {sale.customerNote || 'ลูกค้า Walk-in หน้างาน'} —{' '}
+                          <span className="font-mono text-teal-700">
+                            {formatBaht(sale.totalAmount)}
+                          </span>
+                        </p>
+                      </div>
+
+                      {onUpdateWalkInSale && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdateWalkInSale({
+                              ...sale,
+                              barcodeCode: saleCode,
+                              isCheckedIn: !sale.isCheckedIn,
+                              checkedInAt: !sale.isCheckedIn
+                                ? formatNowCheckInTimestamp()
+                                : '',
+                            })
+                          }
+                          className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold cursor-pointer transition-colors ${
+                            sale.isCheckedIn
+                              ? 'bg-sky-600 text-white'
+                              : 'bg-slate-900 hover:bg-slate-800 text-white'
+                          }`}
+                        >
+                          <UserCheck className="w-4 h-4" />
+                          {sale.isCheckedIn
+                            ? `เช็คอินแล้ว (${sale.checkedInAt || ''})`
+                            : 'กดเช็คอินเข้างาน (Walk-in)'}
+                        </button>
+                      )}
+                    </div>
+
+                    <TicketBarcodeQrCard
+                      code={saleCode}
+                      title={`บัตร Walk-in (${sale.quantity} ใบ)`}
+                      subtitle={sale.customerNote || 'ลูกค้าหน้างาน'}
+                      badgeText={`Walk-in (03) · ${isCash ? 'เงินสด' : 'เงินโอน'}`}
+                      accentColor="#0D9488"
+                      concertName={concertName}
+                      compact
+                    />
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
           {searchResult.exactMatches.length > 0 ? (
             <div className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -419,6 +716,7 @@ export const LookupView: React.FC<LookupViewProps> = ({
                     <BookingCard
                       record={record}
                       categoryColor={categoryColorMap[record.categoryId] || '#2563EB'}
+                      concertName={concertName}
                       concertDefaultPrice={concertDefaultPrice}
                       onUpdateRecord={onUpdateRecord}
                       onDeleteRecord={onDeleteRecord}
@@ -430,7 +728,7 @@ export const LookupView: React.FC<LookupViewProps> = ({
                 ))}
               </div>
             </div>
-          ) : (
+          ) : searchResult.walkInMatches.length === 0 ? (
             /* Not Found Message + Instant Add Table Button */
             <div className="bg-white border-[2.5px] border-slate-300 rounded-2xl p-10 text-center space-y-4 shadow-xs">
               <div className="w-12 h-12 rounded-full bg-slate-100 text-slate-500 flex items-center justify-center mx-auto">
@@ -459,7 +757,7 @@ export const LookupView: React.FC<LookupViewProps> = ({
                 </div>
               )}
             </div>
-          )}
+          ) : null}
 
           {/* Partial / Similar Table Matches (if any) */}
           {searchResult.partialMatches.length > 0 && (
@@ -480,6 +778,7 @@ export const LookupView: React.FC<LookupViewProps> = ({
                     <BookingCard
                       record={record}
                       categoryColor={categoryColorMap[record.categoryId] || '#2563EB'}
+                      concertName={concertName}
                       concertDefaultPrice={concertDefaultPrice}
                       onUpdateRecord={onUpdateRecord}
                       onDeleteRecord={onDeleteRecord}
@@ -580,6 +879,7 @@ export const LookupView: React.FC<LookupViewProps> = ({
       <SeatDetailModal
         records={popupRecords}
         categoryColorMap={categoryColorMap}
+        concertName={concertName}
         concertDefaultPrice={concertDefaultPrice}
         searchQuery={popupNotFoundQuery || activeQuery.trim()}
         showNotFound={Boolean(popupNotFoundQuery)}
@@ -608,6 +908,7 @@ export const LookupView: React.FC<LookupViewProps> = ({
           existingRecords={records}
           initialCategoryId={addModalCategoryId}
           initialTableNumber={addModalPrefillTableNo}
+          concertName={concertName}
           concertDefaultPrice={concertDefaultPrice}
           onAddRecord={(catId, rec) => {
             onAddRecord(catId, rec);

@@ -30,8 +30,10 @@ import {
   parseBookingDay,
 } from '../utils/dateAndTable';
 import { sanitizeSafeUrl, uploadImageWithDriveFallback } from '../utils/media';
+import { generate16DigitTicketCode } from '../utils/ticketCode';
 import { SlipPreviewModal } from './SlipPreviewModal';
 import { CustomAmountInput } from './CustomAmountInput';
+import { TicketBarcodeQrCard } from './TicketBarcodeQrCard';
 
 interface AddTableModalProps {
   isOpen: boolean;
@@ -40,6 +42,7 @@ interface AddTableModalProps {
   initialCategoryId?: string;
   initialTableNumber?: string;
   initialTransferDate?: string;
+  concertName?: string;
   concertDefaultPrice?: number;
   onAddRecord: (categoryId: string, record: SeatRecord) => void;
   onAddMultipleRecords?: (categoryId: string, records: SeatRecord[]) => void;
@@ -112,6 +115,7 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
   initialCategoryId,
   initialTableNumber = '',
   initialTransferDate,
+  concertName,
   concertDefaultPrice,
   onAddRecord,
   onAddMultipleRecords,
@@ -135,6 +139,7 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
   const [slipUrl2, setSlipUrl2] = useState<string>('');
   const [slipFileId2, setSlipFileId2] = useState<string | undefined>(undefined);
   const [uploadingSlipSlot, setUploadingSlipSlot] = useState<1 | 2 | null>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
   const [isPaid, setIsPaid] = useState<boolean>(false);
   const [note, setNote] = useState<string>('');
   const [previewingSlipSlot, setPreviewingSlipSlot] = useState<1 | 2 | null>(null);
@@ -186,6 +191,7 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
     if (!isOpen) {
       wasOpenRef.current = false;
       lastSuggestedCatIdRef.current = '';
+      setPreviewingSlipSlot(null);
       return;
     }
     if (wasOpenRef.current) return;
@@ -214,6 +220,7 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
     setSlipFileId(undefined);
     setSlipUrl2('');
     setSlipFileId2(undefined);
+    setUploadError(null);
     setIsPaid(false);
     setNote('');
     setBatchNote('');
@@ -303,6 +310,70 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
     };
   }, [batchPrefix, batchStartStr, batchEndStr, batchPadLength, zoneRecords]);
 
+  // Live 16-digit Barcode & QR code preview for single table creation
+  const singleEffectiveDateForCode = useMemo(() => {
+    if (markAsBooked && hasValidTransferDate(transferDate)) {
+      return transferDate.trim();
+    }
+    if (hasValidTransferDate(initialTransferDate)) {
+      return String(initialTransferDate).trim();
+    }
+    return getTodayThaiDateString();
+  }, [markAsBooked, transferDate, initialTransferDate]);
+
+  const singlePreviewBarcode = useMemo(
+    () =>
+      generate16DigitTicketCode({
+        dateStr: singleEffectiveDateForCode,
+        categoryId: selectedCategory.id,
+        categoryName: selectedCategory.name,
+        tableNumber: tableNumber.trim() || pattern.suggestedNextTable,
+        sequenceNumber: zoneRecords.length + 1,
+        categories,
+      }),
+    [
+      singleEffectiveDateForCode,
+      selectedCategory.id,
+      selectedCategory.name,
+      tableNumber,
+      pattern.suggestedNextTable,
+      zoneRecords.length,
+      categories,
+    ]
+  );
+
+  // Live 16-digit code preview for first table in batch creation
+  const batchEffectiveDateForCode = useMemo(() => {
+    if (batchMarkAsBooked && hasValidTransferDate(batchTransferDate)) {
+      return batchTransferDate.trim();
+    }
+    if (hasValidTransferDate(initialTransferDate)) {
+      return String(initialTransferDate).trim();
+    }
+    return getTodayThaiDateString();
+  }, [batchMarkAsBooked, batchTransferDate, initialTransferDate]);
+
+  const batchFirstPreviewBarcode = useMemo(() => {
+    const firstTableNo = batchPreview.toCreate[0] || `${batchPrefix.trim()}${batchStartStr || '1'}`;
+    return generate16DigitTicketCode({
+      dateStr: batchEffectiveDateForCode,
+      categoryId: selectedCategory.id,
+      categoryName: selectedCategory.name,
+      tableNumber: firstTableNo,
+      sequenceNumber: batchPreview.start,
+      categories,
+    });
+  }, [
+    batchPreview.toCreate,
+    batchPreview.start,
+    batchPrefix,
+    batchStartStr,
+    batchEffectiveDateForCode,
+    selectedCategory.id,
+    selectedCategory.name,
+    categories,
+  ]);
+
   if (!isOpen) return null;
 
   const zoneColor = selectedCategory.colorHex || '#2563EB';
@@ -311,8 +382,10 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
     const file = e.target.files?.[0];
     if (!file) return;
     setUploadingSlipSlot(1);
+    setUploadError(null);
     try {
       const uploaded = await uploadImageWithDriveFallback(file, {
+        concertName,
         labelPrefix: `Slip1_${tableNumber.trim() || selectedCategory.name}`,
       });
       setSlipUrl(uploaded.url);
@@ -320,6 +393,11 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
       setMarkAsBooked(true);
     } catch (err) {
       console.error('Failed to process slip 1 image:', err);
+      setUploadError(
+        err instanceof Error
+          ? err.message
+          : 'ไม่สามารถอัปโหลดรูปสลิปที่ 1 ได้ กรุณาลองอีกครั้ง'
+      );
     } finally {
       setUploadingSlipSlot(null);
       e.target.value = '';
@@ -330,8 +408,10 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
     const file = e.target.files?.[0];
     if (!file) return;
     setUploadingSlipSlot(2);
+    setUploadError(null);
     try {
       const uploaded = await uploadImageWithDriveFallback(file, {
+        concertName,
         labelPrefix: `Slip2_${tableNumber.trim() || selectedCategory.name}`,
       });
       setSlipUrl2(uploaded.url);
@@ -339,6 +419,11 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
       setMarkAsBooked(true);
     } catch (err) {
       console.error('Failed to process slip 2 image:', err);
+      setUploadError(
+        err instanceof Error
+          ? err.message
+          : 'ไม่สามารถอัปโหลดรูปสลิปที่ 2 ได้ กรุณาลองอีกครั้ง'
+      );
     } finally {
       setUploadingSlipSlot(null);
       e.target.value = '';
@@ -389,11 +474,13 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
       isPaid: markAsBooked ? isPaid : false,
       isBooked: markAsBooked,
       note: note.trim(),
+      barcodeCode: singlePreviewBarcode,
     };
 
     const finalRecord = buildUpdatedSeatRecord(baseRecord, {
       isBooked: markAsBooked,
       paymentMethod: markAsBooked ? paymentMethod : 'transfer',
+      barcodeCode: singlePreviewBarcode,
     });
     onAddRecord(selectedCategory.id, finalRecord);
     onClose();
@@ -417,6 +504,14 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
 
     const createdRecords: SeatRecord[] = batchPreview.toCreate.map(
       (tableNo, idx) => {
+        const tableBarcode = generate16DigitTicketCode({
+          dateStr: effectiveBatchDate || batchEffectiveDateForCode,
+          categoryId: selectedCategory.id,
+          categoryName: selectedCategory.name,
+          tableNumber: tableNo,
+          sequenceNumber: baseRowNumber + idx,
+          categories,
+        });
         const base: SeatRecord = {
           id: `${selectedCategory.id}-batch-${now}-${idx}-${normalizeTableNo(tableNo)}`,
           rowNumber: baseRowNumber + idx,
@@ -438,10 +533,12 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
           isPaid: false,
           isBooked: batchMarkAsBooked,
           note: batchNote.trim(),
+          barcodeCode: tableBarcode,
         };
         return buildUpdatedSeatRecord(base, {
           isBooked: batchMarkAsBooked,
           paymentMethod: batchMarkAsBooked ? batchPaymentMethod : 'transfer',
+          barcodeCode: tableBarcode,
         });
       }
     );
@@ -855,6 +952,22 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
                   </div>
 
                   {/* แนบรูปสลิปที่ 1 & สลิปที่ 2 */}
+                  {uploadError && (
+                    <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs font-semibold flex items-center justify-between gap-2">
+                      <span className="flex items-center gap-1.5">
+                        <AlertCircle className="w-4 h-4 shrink-0" />
+                        {uploadError}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setUploadError(null)}
+                        className="text-red-500 hover:text-red-800 cursor-pointer"
+                        aria-label="ปิดข้อความแจ้งเตือน"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                     {/* สลิปที่ 1 */}
                     <div className="space-y-1.5 p-3 rounded-xl bg-slate-50 border-2 border-slate-200">
@@ -867,6 +980,7 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
                           value={slipUrl}
                           onChange={(e) => {
                             setSlipUrl(e.target.value);
+                            setSlipFileId(undefined);
                             if (e.target.value.trim()) setMarkAsBooked(true);
                           }}
                           placeholder="วางลิงก์รูปสลิปที่ 1 หรือกดแนบรูป..."
@@ -907,6 +1021,7 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
                           value={slipUrl2}
                           onChange={(e) => {
                             setSlipUrl2(e.target.value);
+                            setSlipFileId2(undefined);
                             if (e.target.value.trim()) setMarkAsBooked(true);
                           }}
                           placeholder="วางลิงก์รูปสลิปที่ 2 หรือกดแนบรูป..."
@@ -937,6 +1052,23 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
                     </div>
                   </div>
 
+                  {/* Live Barcode & QR Code 16 หลัก สำหรับโต๊ะที่สร้างใหม่ */}
+                  <TicketBarcodeQrCard
+                    code={singlePreviewBarcode}
+                    title={`โต๊ะ ${tableNumber.trim() || pattern.suggestedNextTable}`}
+                    subtitle={
+                      fullName.trim()
+                        ? `ผู้จอง: ${fullName.trim()}`
+                        : markAsBooked
+                          ? 'โต๊ะจองใหม่'
+                          : 'โต๊ะว่างพร้อมขาย'
+                    }
+                    badgeText={`โซน ${selectedCategory.name}`}
+                    accentColor={zoneColor}
+                    concertName={concertName}
+                    compact
+                  />
+
                   <div className="flex items-center justify-end gap-2.5 pt-3 border-t-2 border-slate-200">
                     <button
                       type="button"
@@ -947,12 +1079,18 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
                     </button>
                     <button
                       type="submit"
-                      disabled={!tableNumber.trim() || Boolean(duplicateInZone)}
+                      disabled={
+                        !tableNumber.trim() ||
+                        Boolean(duplicateInZone) ||
+                        uploadingSlipSlot !== null
+                      }
                       className="inline-flex items-center gap-1.5 px-5 py-2.5 text-xs font-bold text-white rounded-xl border-2 border-black/15 shadow-xs transition-opacity hover:opacity-90 disabled:opacity-50 cursor-pointer"
                       style={{ backgroundColor: zoneColor }}
                     >
                       <Plus className="w-4 h-4" />
-                      บันทึกเพิ่มโต๊ะ {tableNumber.trim() || ''}
+                      {uploadingSlipSlot !== null
+                        ? 'กำลังอัปโหลดสลิป...'
+                        : `บันทึกเพิ่มโต๊ะ ${tableNumber.trim() || ''}`}
                     </button>
                   </div>
                 </form>
@@ -1173,22 +1311,33 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
                     </div>
 
                     {batchPreview.toCreate.length > 0 ? (
-                      <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto pt-1">
-                        {batchPreview.toCreate.slice(0, 40).map((tNo) => (
-                          <span
-                            key={tNo}
-                            className="px-2 py-0.5 rounded-md text-xs font-mono font-bold text-white border border-black/15"
-                            style={{ backgroundColor: zoneColor }}
-                          >
-                            {tNo}
-                          </span>
-                        ))}
-                        {batchPreview.toCreate.length > 40 && (
-                          <span className="px-2 py-0.5 rounded-md text-xs font-semibold text-slate-600 bg-slate-200">
-                            ...และอีก {batchPreview.toCreate.length - 40} โต๊ะ (ถึง{' '}
-                            {batchPreview.toCreate[batchPreview.toCreate.length - 1]})
-                          </span>
-                        )}
+                      <div className="space-y-3">
+                        <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto pt-1">
+                          {batchPreview.toCreate.slice(0, 40).map((tNo) => (
+                            <span
+                              key={tNo}
+                              className="px-2 py-0.5 rounded-md text-xs font-mono font-bold text-white border border-black/15"
+                              style={{ backgroundColor: zoneColor }}
+                            >
+                              {tNo}
+                            </span>
+                          ))}
+                          {batchPreview.toCreate.length > 40 && (
+                            <span className="px-2 py-0.5 rounded-md text-xs font-semibold text-slate-600 bg-slate-200">
+                              ...และอีก {batchPreview.toCreate.length - 40} โต๊ะ (ถึง{' '}
+                              {batchPreview.toCreate[batchPreview.toCreate.length - 1]})
+                            </span>
+                          )}
+                        </div>
+                        <TicketBarcodeQrCard
+                          code={batchFirstPreviewBarcode}
+                          title={`ตัวอย่างรหัสโต๊ะแรก: ${batchPreview.toCreate[0]}`}
+                          subtitle={`ระบบจะสร้างรหัส Barcode & QR Code 16 หลักให้ครบทั้ง ${batchPreview.toCreate.length} โต๊ะอัตโนมัติ`}
+                          badgeText={`โซน ${selectedCategory.name}`}
+                          accentColor={zoneColor}
+                          concertName={concertName}
+                          compact
+                        />
                       </div>
                     ) : (
                       <p className="text-xs text-red-600 font-medium">
@@ -1235,8 +1384,12 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
                 amountText: transferAmountStr ? `${transferAmountStr} บาท` : undefined,
                 dateText: transferDate || '-',
                 isPaid,
+                concertName,
                 onTogglePaid: () => setIsPaid((p) => !p),
-                onReplaceSlipUrl: (newUrl) => setSlipUrl(newUrl),
+                onReplaceSlipUrl: (newUrl, newFileId) => {
+                  setSlipUrl(newUrl);
+                  setSlipFileId(newFileId);
+                },
               }
             : previewingSlipSlot === 2 && slipUrl2
             ? {
@@ -1248,8 +1401,12 @@ export const AddTableModal: React.FC<AddTableModalProps> = ({
                 amountText: transferAmountStr ? `${transferAmountStr} บาท` : undefined,
                 dateText: transferDate || '-',
                 isPaid,
+                concertName,
                 onTogglePaid: () => setIsPaid((p) => !p),
-                onReplaceSlipUrl: (newUrl) => setSlipUrl2(newUrl),
+                onReplaceSlipUrl: (newUrl, newFileId) => {
+                  setSlipUrl2(newUrl);
+                  setSlipFileId2(newFileId);
+                },
               }
             : null
         }
